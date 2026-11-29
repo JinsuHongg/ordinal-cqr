@@ -4,7 +4,7 @@
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 ![PyTorch](https://img.shields.io/badge/PyTorch-2.6%2B-red.svg)
 
-Ordinal Conformalized Quantile Regression (OCQR) is a conformal prediction framework for ordinal outcomes $\mathcal{Y} = \{0, 1, \ldots, K-1\}$. It combines continuous quantile regression, true-label Mondrian calibration, candidate-specific interval-bin intersection, and an add-only ordinal hull to produce nonempty, contiguous prediction sets with finite-sample class-conditional coverage under within-class exchangeability.
+Ordinal Conformalized Quantile Regression (OCQR) is a conformal prediction framework for ordinal outcomes $\mathcal{Y} = \lbrace 0, 1, \ldots, K-1 \rbrace$. It combines continuous quantile regression, true-label Mondrian calibration, candidate-specific interval-bin intersection, and an add-only ordinal hull to produce nonempty, contiguous prediction sets with finite-sample class-conditional coverage under within-class exchangeability.
 
 ## Repository Structure
 
@@ -42,7 +42,7 @@ Each sample exposes $(X, Z, Y_{\mathrm{ord}})$, where $Z \in \mathbb{R}$ is a nu
 1. **Quantile Regression & Crossing Correction**: Predict lower and upper quantiles and sort endpoints $\widehat\ell(X) \le \widehat u(X)$.
 2. **True-Label Mondrian Calibration**: Compute signed CQR scores $s_i = \max(\widehat\ell(X_i) - Z_i, Z_i - \widehat u(X_i))$ grouped by supplied $Y_{\mathrm{ord}, i}$, using the exact augmented order statistic at rank $r_k = \lceil (N_k + 1)(1 - \alpha) \rceil$ (falling back to $+\infty$ when unattainable).
 3. **Candidate-Specific Inversion**: Include class $k$ in the raw set $C_{\mathrm{raw}}(X)$ iff $[\widehat\ell(X) - \hat q_k, \widehat u(X) + \hat q_k] \cap B_k \neq \varnothing$.
-4. **Fallback & Ordinal Hull**: Replace an empty raw set with $\mathcal{Y}$, then take $\operatorname{Hull}(\widetilde C_{\mathrm{raw}}(X)) = \{\min, \ldots, \max\}$ so final sets are always nonempty and contiguous.
+4. **Fallback & Ordinal Hull**: Replace an empty raw set with $\mathcal{Y}$, then take $\mathrm{Hull}(\widetilde C_{\mathrm{raw}}(X)) = \lbrace \min, \ldots, \max \rbrace$ so final sets are always nonempty and contiguous.
 
 ### Evaluation Metrics
 
