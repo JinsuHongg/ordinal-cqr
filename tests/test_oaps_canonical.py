@@ -22,8 +22,8 @@ def test_oaps_grows_from_mode_toward_more_probable_neighbor() -> None:
     # Greedy order is 1 (mode), 2, 3, 0. Scores are the interval mass
     # immediately before each class enters that nested sequence.
     torch.testing.assert_close(scores, torch.tensor([[0.9, 0.0, 0.4, 0.6]]))
-    assert oaps_prediction_sets(probs, 0.4).tolist() == [[False, True, True, False]]
-    assert oaps_prediction_sets(probs, 0.6).tolist() == [[False, True, True, True]]
+    assert torch.equal(oaps_prediction_sets(probs, 0.4), torch.tensor([[False, True, True, False]]))
+    assert torch.equal(oaps_prediction_sets(probs, 0.6), torch.tensor([[False, True, True, True]]))
 
 
 def test_oaps_adjacent_probability_ties_choose_upper_neighbor() -> None:
@@ -34,7 +34,7 @@ def test_oaps_adjacent_probability_ties_choose_upper_neighbor() -> None:
     # The authors' reference code uses a strict comparison for the left edge,
     # so an equal-probability tie selects the right edge first.
     torch.testing.assert_close(scores, torch.tensor([[0.8, 0.0, 0.6]]))
-    assert oaps_prediction_sets(probs, 0.6).tolist() == [[False, True, True]]
+    assert torch.equal(oaps_prediction_sets(probs, 0.6), torch.tensor([[False, True, True]]))
 
 
 def test_oaps_modal_ties_choose_lowest_class() -> None:
@@ -43,7 +43,7 @@ def test_oaps_modal_ties_choose_lowest_class() -> None:
     scores = oaps_entry_scores(probs)
 
     torch.testing.assert_close(scores, torch.tensor([[0.0, 0.4, 0.6]]))
-    assert oaps_prediction_sets(probs, 0.0).tolist() == [[True, False, False]]
+    assert torch.equal(oaps_prediction_sets(probs, 0.0), torch.tensor([[True, False, False]]))
 
 
 def test_oaps_sets_are_nested_nonempty_contiguous_and_contain_mode() -> None:

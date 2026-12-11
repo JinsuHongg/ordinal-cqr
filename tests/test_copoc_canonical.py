@@ -5,8 +5,8 @@ from ordinal_cqr.explainability.poshoc_uc import (
     APSWrapper,
     ClsCPWrapper,
     COPOCWrapper,
-    _aps_scores,
-    _exact_augmented_quantile,
+    _aps_scores,  # pyright: ignore[reportPrivateUsage]
+    _exact_augmented_quantile,  # pyright: ignore[reportPrivateUsage]
     aps_prediction_sets,
 )
 from ordinal_cqr.models.backbone import (
@@ -19,7 +19,10 @@ from ordinal_cqr.models.backbone import (
 
 def _contiguous(mask: torch.Tensor) -> bool:
     active = mask.nonzero(as_tuple=False).flatten()
-    return bool(len(active) and torch.equal(active, torch.arange(active[0], active[-1] + 1)))
+    if len(active) == 0:
+        return False
+    expected = torch.arange(int(active[0].item()), int(active[-1].item()) + 1)
+    return torch.equal(active, expected)
 
 
 def test_eq5_head_has_expected_transform_and_gradients():
@@ -55,11 +58,13 @@ def test_eq5_head_is_not_the_legacy_binomial_parameterization():
 
 
 class _FixedCOPOC(nn.Module):
-    def __init__(self, logits: torch.Tensor):
-        super().__init__()
+    logits: torch.Tensor
+
+    def __init__(self, logits: torch.Tensor) -> None:
+        super().__init__()  # type: ignore[no-untyped-call]
         self.register_buffer("logits", logits)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.logits[: x.shape[0]]
 
 
@@ -85,7 +90,7 @@ def test_copoc_aps_tie_rule_is_deterministic_and_contiguous():
     wrapper = COPOCWrapper(_FixedCOPOC(logits), num_classes=5, alpha=0.5)
     wrapper.q_hat.fill_(0.45)
     prediction_set = wrapper.predict_step((torch.zeros(1, 3, 1, 4, 4), torch.tensor([3])), 0)["prediction_set"]
-    assert prediction_set.tolist() == [[True, True, True, False, False]]
+    assert torch.equal(prediction_set, torch.tensor([[True, True, True, False, False]]))
     assert _contiguous(prediction_set[0])
 
 
@@ -103,16 +108,16 @@ def test_aps_uses_exact_quantile_and_boundary_including_prefix():
     assert torch.allclose(wrapper.q_hat, torch.tensor(0.7))
     output = wrapper.predict_step((x, z, y), 0)
     prediction_set = output["prediction_set"]
-    assert prediction_set.tolist() == [[True, True, False], [False, True, False]]
-    assert output["target"].tolist() == [0, 1]
+    assert torch.equal(prediction_set, torch.tensor([[True, True, False], [False, True, False]]))
+    assert torch.equal(output["target"], torch.tensor([0, 1]))
 
 
 def test_aps_boundary_rule_handles_ties_and_unattainable_thresholds():
     probabilities = torch.tensor([[0.5, 0.5, 0.0], [0.6, 0.3, 0.1]])
-    assert aps_prediction_sets(probabilities, 0.5).tolist() == [
-        [True, False, False],
-        [True, False, False],
-    ]
+    assert torch.equal(
+        aps_prediction_sets(probabilities, 0.5),
+        torch.tensor([[True, False, False], [True, False, False]]),
+    )
     assert aps_prediction_sets(probabilities, float("inf")).all()
 
 
@@ -125,7 +130,7 @@ def test_lac_uses_supplied_ordinal_labels_and_exact_augmented_rank():
     wrapper.calibrate([(x, z, y)])
     assert torch.allclose(wrapper.q_hat, torch.tensor(0.3))
     output = wrapper.predict_step((x, z, y), 0)
-    assert output["target"].tolist() == [0, 1]
+    assert torch.equal(output["target"], torch.tensor([0, 1]))
 
 
 def test_copoc_uses_supplied_ordinal_label_and_infinite_unattainable_rank():
@@ -137,5 +142,5 @@ def test_copoc_uses_supplied_ordinal_label_and_infinite_unattainable_rank():
     output = wrapper.predict_step(
         (x, torch.tensor([42.0]), torch.tensor([2])), 0
     )
-    assert output["target"].tolist() == [2]
+    assert torch.equal(output["target"], torch.tensor([2]))
     assert output["prediction_set"].all()

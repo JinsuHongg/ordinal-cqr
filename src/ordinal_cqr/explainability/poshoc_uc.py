@@ -1,7 +1,8 @@
 import math
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any
+from typing import Any, cast
 
 import lightning as L
 import numpy as np
@@ -15,7 +16,7 @@ from ..metrics.classification_metrics import ClassificationUQMetrics, OrdinalCQR
 from ..models.backbone import is_unimodal_probabilities
 
 try:
-    from laplace import Laplace
+    from laplace import Laplace  # pyright: ignore[reportUnknownVariableType]
 except ModuleNotFoundError:  # Optional dependency for Laplace-only wrappers.
     Laplace = None
 
@@ -36,39 +37,37 @@ class OrdinalCQRCalibrationMetadata:
 
     def to_class_records(self, class_names: list[str]) -> list[dict[str, Any]]:
         """Convert metadata to strict-JSON-safe per-class records."""
-        tensors = {
-            "counts": self.counts.detach().cpu().tolist(),
-            "ranks": self.requested_ranks.detach().cpu().tolist(),
-            "corrections": self.corrections.detach().cpu().tolist(),
-            "supported": self.supported.detach().cpu().tolist(),
-            "empty": self.empty.detach().cpu().tolist(),
-            "attainable": self.rank_attainable.detach().cpu().tolist(),
-            "score_min": self.score_min.detach().cpu().tolist(),
-            "score_max": self.score_max.detach().cpu().tolist(),
-            "ties": self.tie_counts.detach().cpu().tolist(),
-        }
-        if len(class_names) != len(tensors["counts"]):
+        counts = [int(v.item()) for v in self.counts.detach().cpu()]
+        ranks = [int(v.item()) for v in self.requested_ranks.detach().cpu()]
+        corrections = [float(v.item()) for v in self.corrections.detach().cpu()]
+        supported = [bool(v.item()) for v in self.supported.detach().cpu()]
+        empty = [bool(v.item()) for v in self.empty.detach().cpu()]
+        attainable = [bool(v.item()) for v in self.rank_attainable.detach().cpu()]
+        score_mins = [float(v.item()) for v in self.score_min.detach().cpu()]
+        score_maxs = [float(v.item()) for v in self.score_max.detach().cpu()]
+        ties = [int(v.item()) for v in self.tie_counts.detach().cpu()]
+        if len(class_names) != len(counts):
             raise ValueError("class_names length must match calibration metadata.")
 
         records: list[dict[str, Any]] = []
         for class_id, class_name in enumerate(class_names):
-            correction = float(tensors["corrections"][class_id])
-            score_min = float(tensors["score_min"][class_id])
-            score_max = float(tensors["score_max"][class_id])
+            correction = float(corrections[class_id])
+            score_min = float(score_mins[class_id])
+            score_max = float(score_maxs[class_id])
             records.append(
                 {
                     "class_id": class_id,
                     "class_name": class_name,
-                    "n_k": int(tensors["counts"][class_id]),
-                    "requested_rank": int(tensors["ranks"][class_id]),
-                    "rank_attainable": bool(tensors["attainable"][class_id]),
-                    "supported": bool(tensors["supported"][class_id]),
-                    "empty": bool(tensors["empty"][class_id]),
+                    "n_k": int(counts[class_id]),
+                    "requested_rank": int(ranks[class_id]),
+                    "rank_attainable": bool(attainable[class_id]),
+                    "supported": bool(supported[class_id]),
+                    "empty": bool(empty[class_id]),
                     "q_hat": correction if math.isfinite(correction) else None,
                     "q_hat_is_infinite": math.isinf(correction),
                     "score_min": score_min if math.isfinite(score_min) else None,
                     "score_max": score_max if math.isfinite(score_max) else None,
-                    "tie_count": int(tensors["ties"][class_id]),
+                    "tie_count": int(ties[class_id]),
                 }
             )
         return records
@@ -84,11 +83,11 @@ class SafeLaplaceModel(nn.Module):
     """
 
     def __init__(self, base_model: nn.Module) -> None:
-        super().__init__()
+        super().__init__()  # type: ignore[no-untyped-call]
         self.backbone = base_model
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.backbone(x)
+        return cast(torch.Tensor, self.backbone(x))
 
 
 class LaplaceWrapper(L.LightningModule):
@@ -98,25 +97,18 @@ class LaplaceWrapper(L.LightningModule):
     the curvature (Hessian) on a calibration subset.
 
     Attributes:
-        base_model (L.LightningModule): The underlying pre-trained model.
+        base_model (nn.Module): The underlying pre-trained model.
         subset_size (int): Max number of samples for Hessian matrix construction.
         alpha (float): Target miscoverage rate.
         la (Optional[Laplace]): Fitted Laplace approximation instance.
     """
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
-    num_classes: int
-    class_mapping: dict[str, int]
-    thresholds: list[float]
-    q_hat: torch.Tensor
-    q_hats: torch.Tensor
-    lambda_hat: torch.Tensor
-    test_uq_metrics: Any
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         subset_size: int = 2000,
         alpha: float = 0.05,
     ) -> None:
@@ -128,14 +120,16 @@ class LaplaceWrapper(L.LightningModule):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Standard deterministic forward pass using MAP point estimates."""
-        return self.base_model(x)
+        return cast(torch.Tensor, self.base_model(x))
 
-    def fit_laplace(self, train_dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def fit_laplace(self, train_dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         """Fits the Laplace Approximation post-hoc on a data subset."""
         lgr_logger.info("Initializing post-hoc Laplace Approximation fitting...")
+        if Laplace is None:
+            raise RuntimeError("laplace-torch is required for LaplaceWrapper.")
 
         # Extract the raw nn.Module from the Lightning container
-        raw_model = getattr(self.base_model, "base_model", self.base_model)
+        raw_model = cast(nn.Module, getattr(self.base_model, "base_model", self.base_model))
         safe_model = SafeLaplaceModel(raw_model).to(self.device)
         safe_model.eval()
 
@@ -147,27 +141,27 @@ class LaplaceWrapper(L.LightningModule):
             hessian_structure="kron",
         )
 
-        X_collect: list[torch.Tensor] = []
-        Y_collect: list[torch.Tensor] = []
+        x_collect: list[torch.Tensor] = []
+        y_collect: list[torch.Tensor] = []
         count = 0
 
         with torch.no_grad():
             for batch in train_dataloader:
                 x, y = batch[0].to(self.device), batch[1].to(self.device)
-                X_collect.append(x)
-                Y_collect.append(y)
+                x_collect.append(x)
+                y_collect.append(y)
                 count += x.size(0)
                 if count >= self.subset_size:
                     break
 
-        X = torch.cat(X_collect, dim=0)[: self.subset_size]
-        Y = torch.cat(Y_collect, dim=0)[: self.subset_size]
+        x_subset = torch.cat(x_collect, dim=0)[: self.subset_size]
+        y_subset = torch.cat(y_collect, dim=0)[: self.subset_size]
 
         # Ensure target tensor is 2D for regression likelihood format: [N, 1]
-        if Y.ndim == 1:
-            Y = Y.unsqueeze(-1)
+        if y_subset.ndim == 1:
+            y_subset = y_subset.unsqueeze(-1)
 
-        dataset = torch.utils.data.TensorDataset(X, Y)
+        dataset = torch.utils.data.TensorDataset(x_subset, y_subset)
         loader = DataLoader(dataset, batch_size=128, shuffle=True)
 
         self.la.fit(loader)
@@ -204,19 +198,34 @@ class OrdinalCQRWrapper(L.LightningModule):
     by evaluating interval intersection against continuous class thresholds.
     """
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
+    threshold_tensor: torch.Tensor
     q_hat: torch.Tensor
     q_hats: torch.Tensor
-    lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    class_supported: torch.Tensor
+    calibration_counts: torch.Tensor
+    calibration_ranks: torch.Tensor
+    calibration_empty: torch.Tensor
+    calibration_rank_attainable: torch.Tensor
+    calibration_score_min: torch.Tensor
+    calibration_score_max: torch.Tensor
+    calibration_tie_counts: torch.Tensor
+    calibration_complete: torch.Tensor
+    pooled_calibration_count: torch.Tensor
+    pooled_calibration_rank: torch.Tensor
+    pooled_calibration_rank_attainable: torch.Tensor
+    pooled_calibration_score_min: torch.Tensor
+    pooled_calibration_score_max: torch.Tensor
+    pooled_calibration_tie_count: torch.Tensor
+    test_uq_metrics: OrdinalCQRMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int,
         class_mapping: dict[str, int],
         thresholds: list[float],
@@ -353,18 +362,18 @@ class OrdinalCQRWrapper(L.LightningModule):
         self, z: torch.Tensor, y_ord: torch.Tensor
     ) -> torch.Tensor:
         """Validate finite targets, ordinal labels, and target/bin consistency."""
-        torch._assert_async(torch.isfinite(z).all(), "OrdinalCQR Z must be finite.")
+        torch._assert_async(torch.isfinite(z).all(), "OrdinalCQR Z must be finite.")  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
         if y_ord.is_floating_point():
-            torch._assert_async(
+            torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
                 (y_ord == torch.round(y_ord)).all(),
                 "OrdinalCQR Y_ord must contain integer-valued labels.",
             )
         y_long = y_ord.to(dtype=torch.long)
-        torch._assert_async(
+        torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
             ((y_long >= 0) & (y_long < self.num_classes)).all(),
             "OrdinalCQR Y_ord labels must be in [0, num_classes).",
         )
-        torch._assert_async(
+        torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
             (self._class_indices(z) == y_long).all(),
             "OrdinalCQR target-label-bin consistency failed.",
         )
@@ -376,7 +385,7 @@ class OrdinalCQRWrapper(L.LightningModule):
         """Extract, validate, and deterministically order quantile endpoints."""
         raw_lo = predictions[:, self.lower_idx]
         raw_hi = predictions[:, self.upper_idx]
-        torch._assert_async(
+        torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
             (torch.isfinite(raw_lo) & torch.isfinite(raw_hi)).all(),
             "OrdinalCQR quantile endpoints must be finite.",
         )
@@ -483,7 +492,7 @@ class OrdinalCQRWrapper(L.LightningModule):
         )
 
     def calibrate(
-        self, calibration_dataloader: torch.utils.data.DataLoader[Any]
+        self, calibration_dataloader: Iterable[tuple[Any, ...]]
     ) -> None:
         """Executes CQR calibration (Mondrian or Marginal)."""
         lgr_logger.info("Initializing OrdinalCQR Calibration...")
@@ -501,13 +510,13 @@ class OrdinalCQRWrapper(L.LightningModule):
                 )
                 x, z, y_ord = self._unpack_ordinal_batch(device_batch)
                 y_ord = self._validate_targets(z, y_ord)
-                preds = self.base_model(x)
+                preds = cast(torch.Tensor, self.base_model(x))
 
                 pred_lo, pred_hi = self._ordered_finite_endpoints(preds)
 
                 # CQR non-conformity score uses the numeric target Z.
                 scores = torch.max(pred_lo - z, z - pred_hi)
-                torch._assert_async(
+                torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
                     torch.isfinite(scores).all(),
                     "OrdinalCQR nonconformity scores must be finite.",
                 )
@@ -603,7 +612,7 @@ class OrdinalCQRWrapper(L.LightningModule):
         x, z, y_ord = self._unpack_ordinal_batch(batch)
         z = z.to(x.device)
         y_ord = self._validate_targets(z, y_ord.to(x.device))
-        preds = self.base_model(x)
+        preds = cast(torch.Tensor, self.base_model(x))
 
         pred_lo, pred_hi = self._ordered_finite_endpoints(preds)
         
@@ -680,19 +689,14 @@ class OrdinalCQRWrapper(L.LightningModule):
 class CPWrapper(L.LightningModule):
     """Split Conformal Prediction wrapper for standard regression models."""
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
-    num_classes: int
-    class_mapping: dict[str, int]
-    thresholds: list[float]
     q_hat: torch.Tensor
-    q_hats: torch.Tensor
-    lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    score_metric: Callable[[torch.Tensor, torch.Tensor], torch.Tensor]
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         score_type: str = "l1",
         alpha: float = 0.05,
     ) -> None:
@@ -707,10 +711,10 @@ class CPWrapper(L.LightningModule):
         self.register_buffer("q_hat", torch.tensor(float("inf")))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.base_model(x)
+        return cast(torch.Tensor, self.base_model(x))
 
     def calibrate(
-        self, calibration_dataloader: torch.utils.data.DataLoader[Any]
+        self, calibration_dataloader: Iterable[tuple[torch.Tensor, ...]]
     ) -> None:
         lgr_logger.info("Initializing Regression Split CP Calibration...")
         self.base_model.eval()
@@ -719,7 +723,7 @@ class CPWrapper(L.LightningModule):
         with torch.no_grad():
             for batch in calibration_dataloader:
                 x, y = batch[0].to(self.device), batch[1].to(self.device)
-                preds = self.base_model(x)
+                preds = cast(torch.Tensor, self.base_model(x))
 
                 # Enforce 1D tensor view to preserve structural stability during inference
                 preds_flat = preds.view(-1)
@@ -728,7 +732,7 @@ class CPWrapper(L.LightningModule):
 
         all_scores = torch.cat(scores, dim=0)
         n = all_scores.numel()
-        q_level = min(max(np.ceil((n + 1) * (1.0 - self.alpha)) / n, 0.0), 1.0)
+        q_level = float(min(max(np.ceil((n + 1) * (1.0 - self.alpha)) / n, 0.0), 1.0))
         self.q_hat = torch.quantile(all_scores, q_level)
         lgr_logger.info(f"Calibration completed. Q_hat = {self.q_hat.item():.4f}")
 
@@ -736,7 +740,7 @@ class CPWrapper(L.LightningModule):
         self, batch: tuple[torch.Tensor, ...], batch_idx: int
     ) -> dict[str, torch.Tensor]:
         x = batch[0]
-        preds = self.base_model(x).view(-1)
+        preds = cast(torch.Tensor, self.base_model(x)).view(-1)
         return {
             "y_hat": preds,
             "lower": preds - self.q_hat,
@@ -745,74 +749,38 @@ class CPWrapper(L.LightningModule):
 
 
 class CQRWrapper(L.LightningModule):
-    """Conformalized Quantile Regression (CQR) wrapper.
+    """Conformalized Quantile Regression (CQR) wrapper."""
 
-    This wrapper applies conformal prediction to a pre-trained quantile
-    regression model to provide valid prediction intervals.
-
-    Args:
-        trained_model: Pre-trained Quantile Regression model.
-        alpha: Desired error rate (e.g., 0.1 for 90% coverage).
-        lower_idx: Column index of the lower bound output.
-        upper_idx: Column index of the upper bound output.
-
-    Attributes:
-        base_model: The underlying pre-trained model.
-        alpha: The specified error rate.
-        lower_idx: Index of the lower quantile.
-        upper_idx: Index of the upper quantile.
-        q_hat: The calculated correction factor for prediction intervals.
-    """
-
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
-    num_classes: int
-    class_mapping: dict[str, int]
-    thresholds: list[float]
     q_hat: torch.Tensor
-    q_hats: torch.Tensor
-    lambda_hat: torch.Tensor
-    test_uq_metrics: Any
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         alpha: float = 0.1,
-        lower_idx: int = 0,  # Index of the lower quantile (e.g., 0.05) in model output
-        upper_idx: int = -1,  # Index of the upper quantile (e.g., 0.95) in model output
-    ):
+        lower_idx: int = 0,
+        upper_idx: int = -1,
+    ) -> None:
         super().__init__()
         self.base_model = trained_model
         self.alpha = alpha
         self.lower_idx = lower_idx
         self.upper_idx = upper_idx
-
-        # Register buffer for the correction factor
         self.register_buffer("q_hat", torch.tensor(0.0))
 
-    def forward(self, x):
-        """Forward pass using the base model.
-
-        Args:
-            x: Input tensor.
-
-        Returns:
-            Model output.
-        """
-        return self.base_model(x)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass using the base model."""
+        return cast(torch.Tensor, self.base_model(x))
 
     def calibrate(
-        self, calibration_dataloader: torch.utils.data.DataLoader[Any]
+        self, calibration_dataloader: Iterable[tuple[torch.Tensor, ...]]
     ) -> None:
-        """Runs calibration to find the scalar 'q_hat' correction factor.
-
-        Args:
-            calibration_dataloader: torch.utils.data.DataLoader[Any] for the calibration set.
-        """
+        """Runs calibration to find the scalar 'q_hat' correction factor."""
         lgr_logger.info("Starting CQR Calibration...")
         self.base_model.eval()
 
-        scores = []
+        scores: list[torch.Tensor] = []
         device = self.device
 
         with torch.no_grad():
@@ -821,32 +789,18 @@ class CQRWrapper(L.LightningModule):
                 x = x.to(device)
                 y = y.to(device)
 
-                # Get Quantile Predictions [Batch, Num_Quantiles]
-                preds = self.base_model(x)
-
-                # Extract Lower and Upper Bounds
+                preds = cast(torch.Tensor, self.base_model(x))
                 y = y.squeeze()
                 pred_lo = preds[:, self.lower_idx]
                 pred_hi = preds[:, self.upper_idx]
-
-                # Calculate CQR Non-Conformity Score
-                # Score = max( lower - y,  y - upper )
-                # Meaning: "How far is the point outside the interval?"
-                #   - If point is inside, score is negative (distance to boundary)
-                #   - If point is outside, score is positive
                 score = torch.max(pred_lo - y, y - pred_hi)
                 scores.append(score)
 
-        scores = torch.cat(scores)
+        all_scores = torch.cat(scores)
+        n = len(all_scores)
+        q_level = float(min(1.0, max(0.0, np.ceil((n + 1) * (1 - self.alpha)) / n)))
+        q_val = torch.quantile(all_scores, q_level)
 
-        # Compute Quantile for Correction
-        n = len(scores)
-        q_level = np.ceil((n + 1) * (1 - self.alpha)) / n
-        q_level = min(1.0, max(0.0, q_level))
-
-        q_val = torch.quantile(scores, q_level)
-
-        # Store q_hat
         self.q_hat = q_val
         lgr_logger.info("CQR Calibration Complete.")
         lgr_logger.info(f"Correction Factor (Q_hat) = {self.q_hat.item():.4f}")
@@ -857,25 +811,14 @@ class CQRWrapper(L.LightningModule):
     def predict_step(
         self, batch: tuple[torch.Tensor, ...], batch_idx: int
     ) -> dict[str, torch.Tensor]:
-        """Returns the Conformalized Quantile Interval.
-
-        Args:
-            batch: The input batch.
-            batch_idx: Index of the batch.
-
-        Returns:
-            A dictionary containing corrected and raw quantile predictions.
-        """
+        """Returns the Conformalized Quantile Interval."""
         x = batch[0]
-
-        # Get raw quantiles from ResNet34QR
-        preds = self.base_model(x)
+        preds = cast(torch.Tensor, self.base_model(x))
 
         pred_lo = preds[:, self.lower_idx]
         pred_hi = preds[:, self.upper_idx]
         pred_median = preds[:, 1] if preds.shape[1] > 2 else (pred_lo + pred_hi) / 2
 
-        # Apply CQR Correction
         corrected_lo = pred_lo - self.q_hat
         corrected_hi = pred_hi + self.q_hat
 
@@ -889,47 +832,33 @@ class CQRWrapper(L.LightningModule):
 
 
 class ClsCPWrapper(L.LightningModule):
-    """Conformal Prediction wrapper for Classification (LAC).
+    """Conformal Prediction wrapper for Classification (LAC)."""
 
-    This wrapper applies the Least Ambiguous Coverage (LAC) method to provide
-    valid prediction sets with specified coverage.
-
-    Args:
-        trained_model: The pre-trained LightningModule for classification.
-        alpha: Error rate (e.g., 0.05 for 95% coverage).
-
-    Attributes:
-        base_model: The underlying pre-trained model.
-        alpha: The specified error rate.
-        q_hat: The calculated quantile for prediction sets.
-    """
-
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
     q_hat: torch.Tensor
     q_hats: torch.Tensor
-    lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    test_uq_metrics: ClassificationUQMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.05,
         class_wise: bool = False,
         class_mapping: dict[str, int] | None = None,
         thresholds: list[float] | None = None,
-    ):
+    ) -> None:
         super().__init__()
         self.base_model = trained_model
         self.alpha = alpha
         self.class_wise = class_wise
         self.num_classes = num_classes
         self.class_mapping = class_mapping or {"FQ": 0, "B": 1, "C": 2, "M": 3, "X": 4}
-        self.thresholds = thresholds or [2, 3, 4, 5]
+        self.thresholds = thresholds or [2.0, 3.0, 4.0, 5.0]
 
         if self.class_wise:
             self.register_buffer("q_hats", torch.ones(num_classes) * 1.0)
@@ -937,8 +866,8 @@ class ClsCPWrapper(L.LightningModule):
             self.register_buffer("q_hat", torch.tensor(1.0))
         self.test_uq_metrics = ClassificationUQMetrics(num_classes=num_classes)
 
-    def _get_class_idx_from_value(self, value):
-        v = value.item()
+    def _get_class_idx_from_value(self, value: torch.Tensor) -> int:
+        v = float(value.item())
         if v < self.thresholds[0]:
             return 0
         for i in range(len(self.thresholds) - 1):
@@ -946,29 +875,22 @@ class ClsCPWrapper(L.LightningModule):
                 return i + 1
         return len(self.thresholds)
 
-    def forward(self, x):
-        """Forward pass using the base model.
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass using the base model."""
+        return cast(torch.Tensor, self.base_model(x))
 
-        Args:
-            x: Input tensor.
-
-        Returns:
-            Model logits.
-        """
-        return self.base_model(x)
-
-    def calibrate(self, dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         """Runs calibration to find the scalar 'q_hat'."""
         lgr_logger.info("Starting Classification CP (LAC) Calibration...")
         self.base_model.eval()
-        scores = []
-        labels = []
+        scores: list[torch.Tensor] = []
+        labels: list[torch.Tensor] = []
         device = self.device
         with torch.no_grad():
             for batch in dataloader:
                 x, y = batch[0], _classification_labels(batch)
                 x, y = x.to(device), y.to(device)
-                logits = self.base_model(x)
+                logits = cast(torch.Tensor, self.base_model(x))
                 probs = torch.softmax(logits, dim=1)
                 true_probs = probs.gather(1, y.view(-1, 1)).squeeze(1)
                 score = 1.0 - true_probs
@@ -996,7 +918,7 @@ class ClsCPWrapper(L.LightningModule):
     ) -> dict[str, torch.Tensor]:
         """Returns the Conformal Prediction Set."""
         x, y = batch[0], _classification_labels(batch)
-        logits = self.base_model(x)
+        logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=1)
 
         if self.class_wise:
@@ -1030,47 +952,33 @@ class ClsCPWrapper(L.LightningModule):
 
 
 class APSWrapper(L.LightningModule):
-    """Adaptive Prediction Sets (APS) for Classification.
+    """Adaptive Prediction Sets (APS) for Classification."""
 
-    Implements the standard APS method (Romano et al. 2020) which produces
-    adaptive prediction sets by sorting class probabilities.
-
-    Args:
-        trained_model: The pre-trained LightningModule for classification.
-        alpha: Error rate (e.g., 0.05 for 95% coverage).
-
-    Attributes:
-        base_model: The underlying pre-trained model.
-        alpha: The specified error rate.
-        q_hat: The calculated quantile for prediction sets.
-    """
-
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
     q_hat: torch.Tensor
     q_hats: torch.Tensor
-    lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    test_uq_metrics: ClassificationUQMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.05,
         class_wise: bool = False,
         class_mapping: dict[str, int] | None = None,
         thresholds: list[float] | None = None,
-    ):
+    ) -> None:
         super().__init__()
         self.base_model = trained_model
         self.alpha = alpha
         self.class_wise = class_wise
         self.num_classes = num_classes
         self.class_mapping = class_mapping or {"FQ": 0, "B": 1, "C": 2, "M": 3, "X": 4}
-        self.thresholds = thresholds or [2, 3, 4, 5]
+        self.thresholds = thresholds or [2.0, 3.0, 4.0, 5.0]
 
         if self.class_wise:
             self.register_buffer("q_hats", torch.ones(num_classes) * 1.0)
@@ -1078,8 +986,8 @@ class APSWrapper(L.LightningModule):
             self.register_buffer("q_hat", torch.tensor(1.0))
         self.test_uq_metrics = ClassificationUQMetrics(num_classes=num_classes)
 
-    def _get_class_idx_from_value(self, value):
-        v = value.item()
+    def _get_class_idx_from_value(self, value: torch.Tensor) -> int:
+        v = float(value.item())
         if v < self.thresholds[0]:
             return 0
         for i in range(len(self.thresholds) - 1):
@@ -1087,36 +995,32 @@ class APSWrapper(L.LightningModule):
                 return i + 1
         return len(self.thresholds)
 
-    def _compute_class_aps_scores(self, probs):
+    def _compute_class_aps_scores(self, probs: torch.Tensor) -> torch.Tensor:
         return _aps_scores(probs)
 
-    def calibrate(self, dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         """Runs calibration to find the scalar 'q_hat'."""
         lgr_logger.info("Starting APS Calibration...")
         self.base_model.eval()
-        if self.class_wise:
-            class_scores = [[] for _ in range(self.num_classes)]
-        else:
-            scores = []
+        class_scores: list[list[float]] = [[] for _ in range(self.num_classes)]
+        scores: list[torch.Tensor] = []
         device = self.device
         with torch.no_grad():
             for batch in dataloader:
                 x, y = batch[0], _classification_labels(batch)
                 x, y = x.to(device), y.to(device)
-                logits = self.base_model(x)
+                logits = cast(torch.Tensor, self.base_model(x))
                 probs = torch.softmax(logits, dim=1)
 
                 if self.class_wise:
                     aps_scores = self._compute_class_aps_scores(probs)
                     for i in range(len(y)):
-                        # Canonical (X, Z, Y_ord) batches group by supplied Y_ord.
                         cls_idx = (
                             int(y[i])
                             if len(batch) >= 3
                             else self._get_class_idx_from_value(y[i])
                         )
-                        # The score for the true class y[i]
-                        class_scores[cls_idx].append(aps_scores[i, y[i]].item())
+                        class_scores[cls_idx].append(float(aps_scores[i, y[i]].item()))
                 else:
                     scores.append(
                         _aps_scores(probs).gather(1, y.view(-1, 1)).squeeze(1)
@@ -1134,8 +1038,8 @@ class APSWrapper(L.LightningModule):
                     self.q_hats[i] = float("inf")
             lgr_logger.info(f"Calibration Complete. Q_hats = {self.q_hats}")
         else:
-            scores = torch.cat(scores)
-            self.q_hat = _exact_augmented_quantile(scores, self.alpha)
+            all_scores = torch.cat(scores)
+            self.q_hat = _exact_augmented_quantile(all_scores, self.alpha)
             lgr_logger.info(f"Calibration Complete. Q_hat = {self.q_hat.item():.4f}")
 
     def predict_step(
@@ -1143,21 +1047,20 @@ class APSWrapper(L.LightningModule):
     ) -> dict[str, torch.Tensor]:
         """Returns the Adaptive Prediction Set."""
         x, y = batch[0], _classification_labels(batch)
-        logits = self.base_model(x)
+        logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=1)
 
-        batch_size, K = probs.shape
+        batch_size, k_classes = probs.shape
         prediction_sets = torch.zeros(
-            batch_size, K, dtype=torch.bool, device=probs.device
+            batch_size, k_classes, dtype=torch.bool, device=probs.device
         )
 
         if self.class_wise:
             aps_scores = self._compute_class_aps_scores(probs)
             for i in range(batch_size):
-                for k in range(K):
+                for k in range(k_classes):
                     if aps_scores[i, k] <= self.q_hats[k]:
                         prediction_sets[i, k] = True
-                # Ensure at least one class included if none
                 if prediction_sets[i].sum() == 0:
                     _, top_class = torch.max(probs[i], 0)
                     prediction_sets[i, top_class] = True
@@ -1270,19 +1173,18 @@ class OrdinalAPSWrapper(L.LightningModule):
         class_mapping (Dict[str, int]): Mapping from domain-specific string labels to ordinal integers.
     """
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
     q_hat: torch.Tensor
-    q_hats: torch.Tensor
     lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    test_uq_metrics: ClassificationUQMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.05,
         class_wise: bool = False,
@@ -1321,7 +1223,7 @@ class OrdinalAPSWrapper(L.LightningModule):
         """
         return oaps_entry_scores(probs).gather(1, targets.view(-1, 1)).squeeze(1)
 
-    def calibrate(self, dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         """Executes finite-sample conformal calibration to establish optimal q_hat thresholds.
 
         Applies order-statistic sorting to guarantee empirical coverage without relying on
@@ -1337,7 +1239,7 @@ class OrdinalAPSWrapper(L.LightningModule):
             for batch in dataloader:
                 x = batch[0].to(self.device)
                 y = _classification_labels(batch).to(self.device)
-                logits = self.base_model(x)
+                logits = cast(torch.Tensor, self.base_model(x))
                 probs = torch.softmax(logits, dim=-1)
 
                 scores = self._compute_nonconformity_scores(probs, y)
@@ -1354,14 +1256,9 @@ class OrdinalAPSWrapper(L.LightningModule):
     def predict_step(
         self, batch: tuple[torch.Tensor, ...], batch_idx: int
     ) -> dict[str, torch.Tensor]:
-        """Generates contiguous ordinal prediction sets during inference.
-
-        Returns:
-            Dict[str, torch.Tensor]: Dictionary containing raw probabilities, boolean prediction sets,
-                                     and point predictions.
-        """
+        """Generates contiguous ordinal prediction sets during inference."""
         x = batch[0]
-        logits = self.base_model(x)
+        logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=-1)
         prediction_sets = oaps_prediction_sets(probs, self.q_hat)
         y = _classification_labels(batch)
@@ -1395,19 +1292,18 @@ class MinCPSWrapper(L.LightningModule):
         alpha (float): Target error rate.
     """
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
     q_hat: torch.Tensor
-    q_hats: torch.Tensor
     lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    test_uq_metrics: ClassificationUQMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.05,
         class_mapping: dict[str, int] | None = None,
@@ -1435,7 +1331,7 @@ class MinCPSWrapper(L.LightningModule):
         # Evaluate intervals dynamically to identify the maximum probability mass
         # assigned to the tightest contiguous bounds surrounding target y
         for i in range(B):
-            y_true = targets[i].item()
+            y_true = int(targets[i].item())
             best_interval_prob = 0.0
             min_len = K + 1
 
@@ -1443,7 +1339,7 @@ class MinCPSWrapper(L.LightningModule):
             for start in range(y_true + 1):
                 for end in range(y_true, K):
                     interval_len = end - start + 1
-                    interval_prob = probs[i, start : end + 1].sum().item()
+                    interval_prob = float(probs[i, start : end + 1].sum().item())
 
                     # Optimize for shorter length first; tie-break with higher probability mass
                     if interval_len < min_len or (
@@ -1457,7 +1353,7 @@ class MinCPSWrapper(L.LightningModule):
 
         return scores
 
-    def calibrate(self, dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         """Executes marginal calibration for the min-CPS optimization objective."""
         lgr_logger.info("Initializing min-CPS calibration sequence...")
         self.base_model.eval()
@@ -1467,7 +1363,7 @@ class MinCPSWrapper(L.LightningModule):
         with torch.no_grad():
             for batch in dataloader:
                 x, y = batch[0].to(self.device), batch[1].to(self.device)
-                logits = self.base_model(x)
+                logits = cast(torch.Tensor, self.base_model(x))
                 probs = torch.softmax(logits, dim=-1)
 
                 scores = self._compute_mincps_scores(probs, y)
@@ -1491,20 +1387,20 @@ class MinCPSWrapper(L.LightningModule):
     ) -> dict[str, torch.Tensor]:
         """Resolves the minimum-length contiguous interval satisfying the calibrated threshold."""
         x = batch[0]
-        logits = self.base_model(x)
+        logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=-1)
         B, K = probs.shape
 
         prediction_sets = torch.zeros((B, K), dtype=torch.bool, device=probs.device)
-        threshold_prob = 1.0 - self.q_hat.item()
+        threshold_prob = 1.0 - float(self.q_hat.item())
 
         for i in range(B):
-            valid_intervals = []
+            valid_intervals: list[tuple[int, int, int, float]] = []
 
             # Exhaustive linear search over discrete probability space
             for start in range(K):
                 for end in range(start, K):
-                    interval_prob = probs[i, start : end + 1].sum().item()
+                    interval_prob = float(probs[i, start : end + 1].sum().item())
 
                     # Interval is valid if its probability mass satisfies the conformal constraint
                     if interval_prob >= threshold_prob:
@@ -1514,12 +1410,12 @@ class MinCPSWrapper(L.LightningModule):
 
             if valid_intervals:
                 # Sort primarily by interval length (ascending), secondarily by probability (descending)
-                valid_intervals.sort(key=lambda x: (x[2], -x[3]))
+                valid_intervals.sort(key=lambda item: (item[2], -item[3]))
                 best_start, best_end, _, _ = valid_intervals[0]
                 prediction_sets[i, best_start : best_end + 1] = True
             else:
                 # Fallback to point prediction mode if no valid interval satisfies conservative threshold
-                mode_idx = torch.argmax(probs[i]).item()
+                mode_idx = int(torch.argmax(probs[i]).item())
                 prediction_sets[i, mode_idx] = True
 
         return {
@@ -1550,19 +1446,18 @@ class MinRCPSWrapper(MinCPSWrapper):
                             applied to interval cardinality (length).
     """
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
     q_hat: torch.Tensor
-    q_hats: torch.Tensor
     lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    test_uq_metrics: ClassificationUQMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.05,
         reg_weight: float = 0.01,
@@ -1588,14 +1483,14 @@ class MinRCPSWrapper(MinCPSWrapper):
         scores = torch.zeros(B, device=probs.device, dtype=torch.float32)
 
         for i in range(B):
-            y_true = targets[i].item()
+            y_true = int(targets[i].item())
             best_reg_score = float("inf")
 
             # Exhaustive evaluation of valid contiguous bounds containing ground truth y_true
             for start in range(y_true + 1):
                 for end in range(y_true, K):
                     interval_len = end - start + 1
-                    interval_prob = probs[i, start : end + 1].sum().item()
+                    interval_prob = float(probs[i, start : end + 1].sum().item())
 
                     # Regularized objective: balance coverage probability against set cardinality
                     reg_score = (1.0 - interval_prob) + (self.reg_weight * interval_len)
@@ -1611,12 +1506,12 @@ class MinRCPSWrapper(MinCPSWrapper):
     ) -> dict[str, torch.Tensor]:
         """Resolves the shortest regularized interval satisfying the calibrated quantile."""
         x = batch[0]
-        logits = self.base_model(x)
+        logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=-1)
         B, K = probs.shape
 
         prediction_sets = torch.zeros((B, K), dtype=torch.bool, device=probs.device)
-        threshold_val = self.q_hat.item()
+        threshold_val = float(self.q_hat.item())
 
         for i in range(B):
             valid_intervals: list[tuple[int, int, int, float]] = []
@@ -1624,7 +1519,7 @@ class MinRCPSWrapper(MinCPSWrapper):
             for start in range(K):
                 for end in range(start, K):
                     interval_len = end - start + 1
-                    interval_prob = probs[i, start : end + 1].sum().item()
+                    interval_prob = float(probs[i, start : end + 1].sum().item())
                     reg_score = (1.0 - interval_prob) + (self.reg_weight * interval_len)
 
                     # Interval is valid if its regularized score falls below the conformal threshold
@@ -1635,12 +1530,12 @@ class MinRCPSWrapper(MinCPSWrapper):
 
             if valid_intervals:
                 # Sort primarily by interval length (ascending), secondarily by probability mass (descending)
-                valid_intervals.sort(key=lambda x: (x[2], -x[3]))
+                valid_intervals.sort(key=lambda item: (item[2], -item[3]))
                 best_start, best_end, _, _ = valid_intervals[0]
                 prediction_sets[i, best_start : best_end + 1] = True
             else:
                 # Safe fallback: select point prediction mode to guarantee non-empty sets
-                mode_idx = torch.argmax(probs[i]).item()
+                mode_idx = int(torch.argmax(probs[i]).item())
                 prediction_sets[i, mode_idx] = True
 
         return {
@@ -1673,19 +1568,18 @@ class BinomialLACWrapper(L.LightningModule):
         tol (float): Numerical floating-point tolerance for monotonicity verification.
     """
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
     q_hat: torch.Tensor
-    q_hats: torch.Tensor
     lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    test_uq_metrics: ClassificationUQMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.05,
         class_mapping: dict[str, int] | None = None,
@@ -1738,11 +1632,13 @@ class BinomialLACWrapper(L.LightningModule):
 
         # Aggregate violations across the batch
         if violations_before.any() or violations_after.any():
-            invalid_sample_idx = torch.where(
-                violations_before.any(dim=-1) | violations_after.any(dim=-1)
-            )[0][0].item()
+            invalid_sample_idx = int(
+                torch.where(
+                    violations_before.any(dim=-1) | violations_after.any(dim=-1)
+                )[0][0].item()
+            )
             faulty_dist = probs[invalid_sample_idx].detach().cpu().numpy().round(4)
-            mode_idx = modes[invalid_sample_idx].item()
+            mode_idx = int(modes[invalid_sample_idx].item())
 
             error_msg = (
                 f"\n[COPOC Architectural Fatal Error during {context}]\n"
@@ -1755,7 +1651,7 @@ class BinomialLACWrapper(L.LightningModule):
             lgr_logger.error(error_msg)
             raise UnimodalityViolationError(error_msg)
 
-    def calibrate(self, dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         """Executes marginal calibration using standard LAC non-conformity scores."""
         lgr_logger.info(
         "Initializing legacy Binomial-LAC calibration with unimodality assertions..."
@@ -1767,7 +1663,7 @@ class BinomialLACWrapper(L.LightningModule):
         with torch.no_grad():
             for batch_idx, batch in enumerate(dataloader):
                 x, y = batch[0].to(self.device), batch[1].to(self.device)
-                logits = self.base_model(x)
+                logits = cast(torch.Tensor, self.base_model(x))
                 probs = torch.softmax(logits, dim=-1)
 
                 # STRICT ASSERTION: Verify unimodality before computing calibration scores
@@ -1800,7 +1696,7 @@ class BinomialLACWrapper(L.LightningModule):
     ) -> dict[str, torch.Tensor]:
         """Generates contiguous prediction sets via pure level-set LAC thresholding."""
         x = batch[0]
-        logits = self.base_model(x)
+        logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=-1)
 
         # STRICT ASSERTION: Verify unimodality during inference
@@ -1881,6 +1777,8 @@ def aps_prediction_sets(
 
 def _classification_labels(batch: tuple[torch.Tensor, ...]) -> torch.Tensor:
     """Return supplied ``Y_ord`` from canonical batches, with legacy fallback."""
+    if len(batch) < 2:
+        raise ValueError("Expected batch with at least 2 elements.")
     return batch[2] if len(batch) >= 3 else batch[1]
 
 
@@ -1902,9 +1800,17 @@ class COPOCWrapper(L.LightningModule):
     tie; no ordinal hull or empty-set fallback is applied.
     """
 
+    base_model: nn.Module
+    num_classes: int
+    alpha: float
+    class_mapping: dict[str, int]
+    tol: float
+    q_hat: torch.Tensor
+    test_uq_metrics: ClassificationUQMetrics
+
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.05,
         class_mapping: dict[str, int] | None = None,
@@ -1920,16 +1826,17 @@ class COPOCWrapper(L.LightningModule):
         self.test_uq_metrics = ClassificationUQMetrics(num_classes=num_classes)
 
     def _probabilities(self, x: torch.Tensor, context: str) -> torch.Tensor:
-        probs = torch.softmax(self.base_model(x), dim=-1)
+        logits = cast(torch.Tensor, self.base_model(x))
+        probs = torch.softmax(logits, dim=-1)
         if not torch.isfinite(probs).all() or not is_unimodal_probabilities(probs, self.tol).all():
             raise UnimodalityViolationError(
                 f"Canonical COPOC requires finite unimodal probabilities ({context})."
             )
         return probs
 
-    def calibrate(self, dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         self.base_model.eval()
-        scores = []
+        scores: list[torch.Tensor] = []
         with torch.no_grad():
             for batch_idx, batch in enumerate(dataloader):
                 x = batch[0].to(self.device)
@@ -1981,19 +1888,18 @@ class RiskControlWrapper(L.LightningModule):
         delta (float): Confidence level for finite-sample Hoeffding bound correction.
     """
 
-    base_model: L.LightningModule
+    base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
     q_hat: torch.Tensor
-    q_hats: torch.Tensor
     lambda_hat: torch.Tensor
-    test_uq_metrics: Any
+    test_uq_metrics: ClassificationUQMetrics
 
     def __init__(
         self,
-        trained_model: L.LightningModule,
+        trained_model: nn.Module,
         num_classes: int = 5,
         alpha: float = 0.5,
         class_mapping: dict[str, int] | None = None,
@@ -2048,7 +1954,7 @@ class RiskControlWrapper(L.LightningModule):
 
         return min_distances
 
-    def calibrate(self, dataloader: torch.utils.data.DataLoader[Any]) -> None:
+    def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
         """Executes risk-controlling calibration via vectorized grid search and finite-sample bounds."""
         lgr_logger.info(
             f"Initializing Risk Control Calibration (Target Expected Risk <= {self.alpha})..."
@@ -2061,7 +1967,7 @@ class RiskControlWrapper(L.LightningModule):
         with torch.no_grad():
             for batch in dataloader:
                 x, y = batch[0].to(self.device), batch[1].to(self.device)
-                logits = self.base_model(x)
+                logits = cast(torch.Tensor, self.base_model(x))
                 probs = torch.softmax(logits, dim=-1)
 
                 prob_list.append(probs)
@@ -2077,8 +1983,8 @@ class RiskControlWrapper(L.LightningModule):
 
         # Finite-sample Hoeffding upper-bound correction factor for risk control
         # Guarantees that true out-of-distribution risk <= alpha with probability >= (1 - delta)
-        hoeffding_bound_slack = self.max_penalty * np.sqrt(
-            np.log(1.0 / self.delta) / (2.0 * n)
+        hoeffding_bound_slack = self.max_penalty * float(
+            np.sqrt(np.log(1.0 / self.delta) / (2.0 * n))
         )
         adjusted_target_alpha = max(0.0, self.alpha - hoeffding_bound_slack)
 
@@ -2135,7 +2041,7 @@ class RiskControlWrapper(L.LightningModule):
     ) -> dict[str, torch.Tensor]:
         """Generates regularized risk-controlled prediction sets with vectorized gap-filling."""
         x = batch[0]
-        logits = self.base_model(x)
+        logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=-1)
         _B, _K = probs.shape
 

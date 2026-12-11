@@ -51,15 +51,15 @@ def test_mondrian_calibration_uses_exact_order_statistic_and_safe_empty_class() 
 
     torch.testing.assert_close(wrapper.q_hats[:2], torch.tensor([0.4, 0.2]))
     assert torch.isinf(wrapper.q_hats[2])
-    assert wrapper.class_supported.tolist() == [True, True, False]
-    assert wrapper.calibration_counts.tolist() == [2, 1, 0]
-    assert wrapper.calibration_ranks.tolist() == [2, 1, 1]
+    assert torch.equal(wrapper.class_supported, torch.tensor([True, True, False]))
+    assert torch.equal(wrapper.calibration_counts, torch.tensor([2, 1, 0]))
+    assert torch.equal(wrapper.calibration_ranks, torch.tensor([2, 1, 1]))
     metadata = wrapper.get_calibration_metadata()
-    assert metadata.counts.tolist() == [2, 1, 0]
-    assert metadata.requested_ranks.tolist() == [2, 1, 1]
-    assert metadata.supported.tolist() == [True, True, False]
-    assert metadata.empty.tolist() == [False, False, True]
-    assert metadata.rank_attainable.tolist() == [True, True, False]
+    assert torch.equal(metadata.counts, torch.tensor([2, 1, 0]))
+    assert torch.equal(metadata.requested_ranks, torch.tensor([2, 1, 1]))
+    assert torch.equal(metadata.supported, torch.tensor([True, True, False]))
+    assert torch.equal(metadata.empty, torch.tensor([False, False, True]))
+    assert torch.equal(metadata.rank_attainable, torch.tensor([True, True, False]))
     torch.testing.assert_close(
         metadata.score_min[:2], torch.tensor([0.1, 0.2])
     )
@@ -67,7 +67,7 @@ def test_mondrian_calibration_uses_exact_order_statistic_and_safe_empty_class() 
         metadata.score_max[:2], torch.tensor([0.4, 0.2])
     )
     assert torch.isnan(metadata.score_min[2])
-    assert metadata.tie_counts.tolist() == [1, 1, 0]
+    assert torch.equal(metadata.tie_counts, torch.tensor([1, 1, 0]))
     torch.testing.assert_close(
         metadata.corrections[:2], torch.tensor([0.4, 0.2])
     )
@@ -95,7 +95,7 @@ def test_calibration_metadata_retains_ties_at_selected_score() -> None:
     metadata = wrapper.get_calibration_metadata()
 
     torch.testing.assert_close(metadata.corrections[0], torch.tensor(0.2))
-    assert metadata.tie_counts.tolist() == [3, 0, 0]
+    assert torch.equal(metadata.tie_counts, torch.tensor([3, 0, 0]))
 
 
 def test_candidate_specific_membership_is_hulled_and_crossing_is_ordered() -> None:
@@ -108,9 +108,9 @@ def test_candidate_specific_membership_is_hulled_and_crossing_is_ordered() -> No
     batch = (torch.tensor([[1.6, 0.4]]), torch.tensor([1.0]), torch.tensor([1]))
     output = wrapper.predict_step(batch, 0)
 
-    assert output["raw_prediction_set"].tolist() == [[True, False, True]]
-    assert output["prediction_set"].tolist() == [[True, True, True]]
-    assert output["target"].tolist() == [1]
+    assert torch.equal(output["raw_prediction_set"], torch.tensor([[True, False, True]]))
+    assert torch.equal(output["prediction_set"], torch.tensor([[True, True, True]]))
+    assert torch.equal(output["target"], torch.tensor([1]))
 
 
 def test_unattainable_rank_and_empty_raw_set_use_conservative_fallbacks() -> None:
@@ -126,7 +126,8 @@ def test_unattainable_rank_and_empty_raw_set_use_conservative_fallbacks() -> Non
     assert torch.isinf(wrapper.q_hats).all()
     assert not wrapper.class_supported.any()
     empty = torch.zeros((1, 3), dtype=torch.bool)
-    assert wrapper._ordinal_hull(empty).tolist() == [[True, True, True]]
+    hulled = wrapper._ordinal_hull(empty)  # pyright: ignore[reportPrivateUsage]
+    assert torch.equal(hulled, torch.tensor([[True, True, True]]))
 
 
 def test_predict_step_empty_raw_set_uses_full_fallback() -> None:
@@ -138,29 +139,29 @@ def test_predict_step_empty_raw_set_uses_full_fallback() -> None:
         (torch.tensor([[1.0, 1.0]]), torch.tensor([1.0]), torch.tensor([1])), 0
     )
 
-    assert output["raw_prediction_set"].tolist() == [[False, False, False]]
-    assert output["prediction_set"].tolist() == [[True, True, True]]
+    assert torch.equal(output["raw_prediction_set"], torch.tensor([[False, False, False]]))
+    assert torch.equal(output["prediction_set"], torch.tensor([[True, True, True]]))
 
 
 def test_postprocessing_ablations_are_independently_configurable() -> None:
     raw = torch.tensor([[True, False, True], [False, False, False]])
 
     no_fallback = make_wrapper(apply_empty_set_fallback=False)
-    fallback_sets, final_sets = no_fallback._postprocess_sets(raw)
-    assert fallback_sets.tolist() == raw.tolist()
-    assert final_sets.tolist() == [[True, True, True], [False, False, False]]
+    fallback_sets, final_sets = no_fallback._postprocess_sets(raw)  # pyright: ignore[reportPrivateUsage]
+    assert torch.equal(fallback_sets, raw)
+    assert torch.equal(final_sets, torch.tensor([[True, True, True], [False, False, False]]))
 
     no_hull = make_wrapper(enforce_ordinal_hull=False)
-    fallback_sets, final_sets = no_hull._postprocess_sets(raw)
-    assert fallback_sets.tolist() == [[True, False, True], [True, True, True]]
-    assert final_sets.tolist() == fallback_sets.tolist()
+    fallback_sets, final_sets = no_hull._postprocess_sets(raw)  # pyright: ignore[reportPrivateUsage]
+    assert torch.equal(fallback_sets, torch.tensor([[True, False, True], [True, True, True]]))
+    assert torch.equal(final_sets, fallback_sets)
 
     raw_only = make_wrapper(
         apply_empty_set_fallback=False, enforce_ordinal_hull=False
     )
-    fallback_sets, final_sets = raw_only._postprocess_sets(raw)
-    assert fallback_sets.tolist() == raw.tolist()
-    assert final_sets.tolist() == raw.tolist()
+    fallback_sets, final_sets = raw_only._postprocess_sets(raw)  # pyright: ignore[reportPrivateUsage]
+    assert torch.equal(fallback_sets, raw)
+    assert torch.equal(final_sets, raw)
 
 
 def test_nonnegative_correction_clips_only_negative_finite_values() -> None:
@@ -169,10 +170,11 @@ def test_nonnegative_correction_clips_only_negative_finite_values() -> None:
     clipped = make_wrapper(clip_corrections_nonnegative=True)
 
     torch.testing.assert_close(
-        canonical._effective_corrections(corrections), corrections
+        canonical._effective_corrections(corrections),  # pyright: ignore[reportPrivateUsage]
+        corrections,
     )
     torch.testing.assert_close(
-        clipped._effective_corrections(corrections),
+        clipped._effective_corrections(corrections),  # pyright: ignore[reportPrivateUsage]
         torch.tensor([0.0, 0.0, 0.2, float("inf")]),
     )
 
@@ -185,8 +187,8 @@ def test_marginal_mode_preserves_single_correction_and_threshold_boundary() -> N
     output = wrapper.predict_step(batch, 0)
 
     # A point exactly on 0.5 belongs to the right-hand, half-open class bin.
-    assert output["prediction_set"].tolist() == [[False, True, False]]
-    assert output["target"].tolist() == [1]
+    assert torch.equal(output["prediction_set"], torch.tensor([[False, True, False]]))
+    assert torch.equal(output["target"], torch.tensor([1]))
 
 
 def test_marginal_negative_correction_preserves_empty_raw_before_fallback() -> None:
@@ -197,15 +199,21 @@ def test_marginal_negative_correction_preserves_empty_raw_before_fallback() -> N
         (torch.tensor([[1.0, 1.0]]), torch.tensor([1.0]), torch.tensor([1])), 0
     )
 
-    assert output["raw_prediction_set"].tolist() == [[False, False, False]]
-    assert output["prediction_set"].tolist() == [[True, True, True]]
+    assert torch.equal(output["raw_prediction_set"], torch.tensor([[False, False, False]]))
+    assert torch.equal(output["prediction_set"], torch.tensor([[True, True, True]]))
 
 
 def test_integer_targets_preserve_midpoint_thresholds() -> None:
     wrapper = make_wrapper()
 
-    assert wrapper._class_indices(torch.tensor([0, 1, 2])).tolist() == [0, 1, 2]
-    assert wrapper._class_indices(torch.tensor([0.5, 1.5])).tolist() == [1, 2]
+    assert torch.equal(
+        wrapper._class_indices(torch.tensor([0, 1, 2])),  # pyright: ignore[reportPrivateUsage]
+        torch.tensor([0, 1, 2]),
+    )
+    assert torch.equal(
+        wrapper._class_indices(torch.tensor([0.5, 1.5])),  # pyright: ignore[reportPrivateUsage]
+        torch.tensor([1, 2]),
+    )
 
 
 def test_two_item_class_only_batch_derives_ordinal_label() -> None:
@@ -216,8 +224,8 @@ def test_two_item_class_only_batch_derives_ordinal_label() -> None:
         (torch.tensor([[0.9, 1.1]]), torch.tensor([1])), 0
     )
 
-    assert output["target"].tolist() == [1]
-    assert output["numeric_target"].tolist() == [1]
+    assert torch.equal(output["target"], torch.tensor([1]))
+    assert torch.equal(output["numeric_target"], torch.tensor([1]))
 
 
 def test_inconsistent_numeric_target_and_ordinal_label_raise() -> None:
