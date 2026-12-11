@@ -1,16 +1,17 @@
 import tempfile
 from pathlib import Path
+from typing import Any, cast
 
-import pandas as pd
+import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import torch
 from PIL import Image
-from torch.utils.data import TensorDataset
+from torch.utils.data import Dataset, TensorDataset
 
 from ordinal_cqr.datamodules.retina_mnist import OrdinalTargetDataset
 from ordinal_cqr.datasets.adience import AdienceDataset
 from ordinal_cqr.datasets.eyepacs import EyePACSDataset
 from ordinal_cqr.datasets.flare_cls_datasets import (
-    _map_goes_class,
+    _map_goes_class,  # pyright: ignore[reportPrivateUsage]
     build_ocqr_flare_manifest_audit,
     filter_ocqr_flare_rows,
 )
@@ -22,7 +23,10 @@ def _image_tensor(_: Image.Image) -> torch.Tensor:
 
 
 def test_class_only_adapter_emits_numeric_and_ordinal_targets() -> None:
-    source = TensorDataset(torch.zeros((1, 3, 4, 4)), torch.tensor([2]))
+    source = cast(
+        Dataset[tuple[torch.Tensor, int]],
+        TensorDataset(torch.zeros((1, 3, 4, 4)), torch.tensor([2])),
+    )
     x, z, y_ord = OrdinalTargetDataset(source)[0]
 
     assert x.shape == (3, 1, 4, 4)
@@ -112,9 +116,9 @@ def test_solar_retained_population_rule_is_target_specific_and_inclusive() -> No
         excluded_goes_classes=("M0.9",),
     )
 
-    assert retained.index.tolist() == [10, 13, 15]
-    assert retained["id"].tolist() == ["fq-low", "a-high", "m-good"]
-    assert source["id"].tolist() == [
+    assert list(cast(Any, retained.index)) == [10, 13, 15]
+    assert list(cast(Any, retained["id"])) == ["fq-low", "a-high", "m-good"]
+    assert list(cast(Any, source["id"])) == [
         "fq-low", "fq-boundary", "fq-high", "a-high", "m-bad", "m-good"
     ]
     assert _map_goes_class(" fq ") == 0
@@ -149,18 +153,24 @@ def test_solar_manifest_audit_records_policy_exclusions_and_stable_hash() -> Non
     )
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "split.csv"
-        source.to_csv(path, index=False)
-        audit = build_ocqr_flare_manifest_audit(
-            str(path),
-            split_name="calibration",
-            fq_max_intensity=1.0e-7,
-            excluded_goes_classes=("M0.9",),
+        cast(Any, source).to_csv(path, index=False)
+        audit = cast(
+            dict[str, Any],
+            build_ocqr_flare_manifest_audit(
+                str(path),
+                split_name="calibration",
+                fq_max_intensity=1.0e-7,
+                excluded_goes_classes=("M0.9",),
+            ),
         )
-        repeated_audit = build_ocqr_flare_manifest_audit(
-            str(path),
-            split_name="calibration",
-            fq_max_intensity=1.0e-7,
-            excluded_goes_classes=("M0.9",),
+        repeated_audit = cast(
+            dict[str, Any],
+            build_ocqr_flare_manifest_audit(
+                str(path),
+                split_name="calibration",
+                fq_max_intensity=1.0e-7,
+                excluded_goes_classes=("M0.9",),
+            ),
         )
 
     assert audit["source_index"]["row_count"] == 4
