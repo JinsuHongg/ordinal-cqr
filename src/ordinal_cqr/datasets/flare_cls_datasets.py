@@ -1,13 +1,18 @@
+from __future__ import annotations
+
 import hashlib
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
-import hydra
 import numpy as np
-import pandas as pd
+import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import torch
 import xarray as xr
 from loguru import logger as lgr_logger
 from omegaconf import OmegaConf
+from torch.utils.data import Dataset
+from torchvision import transforms  # pyright: ignore[reportMissingTypeStubs]
+from torchvision.io import read_image  # pyright: ignore[reportMissingTypeStubs]
 
 from ordinal_cqr.datasets.surya_zarr import (
     discover_surya_year_groups,
@@ -16,13 +21,29 @@ from ordinal_cqr.datasets.surya_zarr import (
     unambiguous_surya_timestamps,
 )
 
-try:
-    from terratorch_surya.datasets.helio import HelioNetCDFDataset
-except ImportError:
-    HelioNetCDFDataset = object
-from torch.utils.data import Dataset
-from torchvision import transforms
-from torchvision.io import read_image
+if TYPE_CHECKING:
+    class _HelioNetCDFBase:
+        def __init__(self, **kwargs: Any) -> None: ...
+        def filter_valid_indices(self) -> list[Any]: ...
+else:
+    try:
+        from terratorch_surya.datasets.helio import (  # type: ignore[import-not-found]
+            HelioNetCDFDataset as _HelioNetCDFBase,
+        )
+    except ImportError:
+        _HelioNetCDFBase = object
+
+
+def _read_csv_df(path: str | Path) -> pd.DataFrame:
+    """Read a CSV file into a pandas DataFrame."""
+    return cast(pd.DataFrame, cast(Any, pd).read_csv(path))
+
+
+def _index_by_timestamp(df: pd.DataFrame) -> pd.DataFrame:
+    """Parse the ``timestamp`` column into a sorted DatetimeIndex."""
+    indexed = df.copy()
+    indexed["timestamp"] = pd.DatetimeIndex(indexed["timestamp"])
+    return cast(pd.DataFrame, cast(Any, indexed).set_index("timestamp").sort_index())
 
 
 def filter_ocqr_flare_rows(
@@ -50,7 +71,7 @@ def filter_ocqr_flare_rows(
     excluded = pd.Series(False, index=flare_index.index, dtype=bool)
     for mask in exclusion_masks.values():
         excluded |= mask
-    return flare_index.loc[~excluded].copy()
+    return cast(pd.DataFrame, cast(Any, flare_index.loc[~excluded]).copy())
 
 
 def ocqr_flare_row_exclusion_masks(
@@ -70,26 +91,27 @@ def ocqr_flare_row_exclusion_masks(
         missing = ", ".join(sorted(missing_columns))
         raise ValueError(f"Flare index is missing required columns: {missing}.")
 
-    labels = (
-        flare_index[ordinal_label_column].astype("string").str.strip().str.upper()
-    )
+    raw_labels = cast(Any, flare_index[ordinal_label_column]).astype("string")
+    labels = cast(pd.Series, raw_labels.str.strip().str.upper())
     masks: dict[str, pd.Series] = {}
     if fq_max_intensity is not None:
-        numeric_target = pd.to_numeric(
-            flare_index[numeric_target_column], errors="coerce"
+        numeric_series = cast(
+            pd.Series,
+            cast(Any, pd).to_numeric(flare_index[numeric_target_column], errors="coerce"),
         )
-        invalid_fq_target = (labels == "FQ") & ~np.isfinite(numeric_target)
-        if invalid_fq_target.any():
+        numeric_values = cast(np.ndarray[Any, Any], cast(Any, numeric_series).to_numpy(dtype=np.float64))
+        invalid_fq_target = (labels == "FQ") & ~np.isfinite(numeric_values)
+        if bool(np.asarray(invalid_fq_target, dtype=bool).any()):
             raise ValueError(
                 "FQ rows must have finite numeric targets when applying the "
                 "OCQR retained-population rule."
             )
         masks["fq_intensity_at_or_above_threshold"] = (
-            (labels == "FQ") & (numeric_target >= fq_max_intensity)
+            (labels == "FQ") & (numeric_values >= fq_max_intensity)
         )
     if excluded_goes_classes:
         excluded = {str(label).strip().upper() for label in excluded_goes_classes}
-        masks["excluded_goes_class"] = labels.isin(excluded)
+        masks["excluded_goes_class"] = cast(pd.Series, cast(Any, labels).isin(excluded))
     return masks
 
 
@@ -104,7 +126,7 @@ def build_ocqr_flare_manifest_audit(
 ) -> dict[str, object]:
     """Build reproducible source and retained-manifest provenance for one split."""
     source_path = Path(flare_index_path)
-    raw = pd.read_csv(source_path)
+    raw = _read_csv_df(source_path)
     masks = ocqr_flare_row_exclusion_masks(
         raw,
         ordinal_label_column=ordinal_label_column,
@@ -115,9 +137,9 @@ def build_ocqr_flare_manifest_audit(
     excluded = pd.Series(False, index=raw.index, dtype=bool)
     for mask in masks.values():
         excluded |= mask
-    retained = raw.loc[~excluded].copy()
-    labels = retained[ordinal_label_column].map(_map_goes_class)
-    retained_csv = retained.to_csv(index=False, lineterminator="\n").encode("utf-8")
+    retained = cast(pd.DataFrame, cast(Any, raw.loc[~excluded]).copy())
+    labels = [_map_goes_class(val) for val in cast(list[object], cast(Any, retained[ordinal_label_column]).tolist())]
+    retained_csv = str(cast(Any, retained).to_csv(index=False, lineterminator="\n")).encode("utf-8")
     return {
         "split": split_name,
         "source_index": {
@@ -130,14 +152,15 @@ def build_ocqr_flare_manifest_audit(
             "row_count": len(retained),
             "hash_representation": "UTF-8 CSV after policy filtering; source row order and columns preserved",
             "class_counts": {
-                str(class_id): int((labels == class_id).sum())
+                str(class_id): sum(label == class_id for label in labels)
                 for class_id in range(5)
             },
         },
         "exclusions": {
-            "total": int(excluded.sum()),
+            "total": int(np.asarray(excluded, dtype=bool).sum()),
             "by_reason": {
-                reason: int(mask.sum()) for reason, mask in masks.items()
+                reason: int(np.asarray(mask, dtype=bool).sum())
+                for reason, mask in masks.items()
             },
         },
     }
@@ -145,7 +168,7 @@ def build_ocqr_flare_manifest_audit(
 
 def _map_goes_class(value: object) -> int:
     """Map a supplied GOES/FQ class value to the canonical ordinal index."""
-    if pd.isna(value):
+    if value is None or bool(cast(Any, pd).isna(value)):
         raise ValueError("GOES class label must not be missing.")
     normalized_value = str(value).strip().upper()
     if normalized_value == "FQ":
@@ -157,40 +180,11 @@ def _map_goes_class(value: object) -> int:
     return mapping[class_name]
 
 
-class FlareHelioviewerRegDataset(Dataset):
-    """Dataset for solar flare regression using Helioviewer images.
+class FlareHelioviewerRegDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]):
+    """Dataset for solar flare regression using Helioviewer images."""
 
-    This dataset loads sequences of solar images from Helioviewer and pairs them
-    with flare intensity labels for regression tasks.
-
-    Args:
-        input_index_path: Path to the CSV file containing image metadata.
-        input_time_delta: List of time offsets (in minutes) for the input sequence.
-        input_stat_path: Path to the YAML file containing data statistics.
-        flare_index_path: Path to the CSV file containing flare labels.
-        limb_mask_path: Path to the NPY file containing the solar limb mask.
-        scaler_mul: Multiplicative factor for input scaling.
-        scaler_shift: Additive shift for input scaling.
-        scaler_div: Divisor for input scaling.
-        label_type: Column name in flare_index for the target label.
-        target_norm_type: Type of normalization for the target (e.g., 'log').
-        phase: Dataset phase ('train', 'val', or 'test').
-
-    Attributes:
-        input_time_delta: List of time offsets for the input sequence.
-        stats: Loaded data statistics.
-        limb_mask: Solar limb mask array.
-        scaler_mul: Multiplicative factor for input scaling.
-        scaler_shift: Additive shift for input scaling.
-        scaler_div: Divisor for input scaling.
-        label_type: Column name for the target label.
-        target_norm_type: Type of normalization for the target.
-        phase: Dataset phase.
-        index: Image metadata index.
-        flare_index: Flare labels index.
-        augment: Augmentation pipeline for training.
-        valid_timestamps: List of timestamps with valid input sequences and labels.
-    """
+    valid_timestamps: list[pd.Timestamp]
+    augment: transforms.Compose | None
 
     def __init__(
         self,
@@ -206,11 +200,11 @@ class FlareHelioviewerRegDataset(Dataset):
         target_norm_type: str,
         phase: str,
         ordinal_label_type: str = "max_goes_class",
-    ):
+    ) -> None:
         super().__init__()
         self.input_time_delta = input_time_delta
-        self.stats = OmegaConf.load(input_stat_path)  # input data statistics
-        self.limb_mask = np.load(limb_mask_path)
+        self.stats: Any = OmegaConf.load(input_stat_path)
+        self.limb_mask: np.ndarray[Any, Any] = cast(np.ndarray[Any, Any], np.load(limb_mask_path))
         self.scaler_mul = scaler_mul
         self.scaler_shift = scaler_shift
         self.scaler_div = scaler_div
@@ -219,181 +213,103 @@ class FlareHelioviewerRegDataset(Dataset):
         self.phase = phase
         self.ordinal_label_type = ordinal_label_type
 
-        # load index file
-        self.index = pd.read_csv(input_index_path)
-        self.index["timestamp"] = pd.to_datetime(self.index["timestamp"])
-        self.index.set_index("timestamp", inplace=True)
-        self.index.sort_index(inplace=True)
-        self.flare_index = pd.read_csv(flare_index_path)
-        self.flare_index["timestamp"] = pd.to_datetime(self.flare_index["timestamp"])
-        self.flare_index.set_index("timestamp", inplace=True)
-        self.flare_index.sort_index(inplace=True)
-        self._get_valid_indices()
-        lgr_logger.info(f"{self.phase} instances: {self.__len__()}")
+        self.index = _index_by_timestamp(_read_csv_df(input_index_path))
+        self.flare_index = _index_by_timestamp(_read_csv_df(flare_index_path))
 
-        # Define Augmentation (Only for Training)
+        self._get_valid_indices()
+        lgr_logger.info(f"{self.phase} instances: {len(self)}")
+
         if self.phase == "train":
-            self.augment = transforms.Compose(
+            self.augment = transforms.Compose(  # pyright: ignore[reportUnknownMemberType]
                 [
-                    transforms.RandomRotation(degrees=11),
-                    transforms.RandomHorizontalFlip(p=0.5),
-                    transforms.RandomVerticalFlip(p=0.5),
+                    transforms.RandomRotation(degrees=11),  # pyright: ignore[reportUnknownMemberType]
+                    transforms.RandomHorizontalFlip(p=0.5),  # pyright: ignore[reportUnknownMemberType]
+                    transforms.RandomVerticalFlip(p=0.5),  # pyright: ignore[reportUnknownMemberType]
                 ]
             )
         else:
-            self.augment = None  # No augmentation for validation/test
+            self.augment = None
 
-    def __len__(self):
-        """Returns the number of samples in the dataset.
-
-        Returns:
-            The number of valid timestamps.
-        """
+    def __len__(self) -> int:
+        """Return the number of valid timestamps."""
         return len(self.valid_timestamps)
 
-    def __getitem__(self, idx: int):
-        """Returns a single sample from the dataset.
-
-        Args:
-            idx: Index of the sample.
-
-        Returns:
-            ``(X, Z, Y_ord, timestamp)``. ``Y_ord`` comes from the supplied
-            flare-class field; the timestamp is retained as provenance.
-        """
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
+        """Return ``(X, Z, Y_ord, timestamp)`` for one Helioviewer sequence."""
         current_time = self.valid_timestamps[idx]
-
-        # Calculate all timestamps needed for this sample
-        # e.g., current_time - 10min, current_time - 0min
         required_times = [
-            current_time + pd.Timedelta(minutes=dt) for dt in self.input_time_delta
+            cast(pd.Timestamp, current_time + pd.Timedelta(minutes=dt))
+            for dt in self.input_time_delta
         ]
 
-        # Load and stack all images
-        images = []
+        images: list[torch.Tensor] = []
         for t in required_times:
-            # We know 't' exists because of _get_valid_indices validation
-            img_path = self.index.loc[t, "input"]
+            img_path = str(cast(Any, self.index).loc[t, "input"])
             img = read_image(img_path)
             images.append(self.transform(img))
 
-        # Stack along the first dimension (C, H, W) -> (Num_Frames, C, H, W)
-        x = torch.stack(images, dim=1)
-        x = x.float()
-
-        target = self.transform_target(
-            self.flare_index.loc[current_time, self.label_type]
-        )
-
-        ordinal_label = _map_goes_class(
-            self.flare_index.loc[current_time, self.ordinal_label_type]
-        )
+        x = torch.stack(images, dim=1).float()
+        raw_target: Any = cast(Any, self.flare_index).loc[current_time, self.label_type]
+        target = self.transform_target(raw_target)
+        raw_ord: Any = cast(Any, self.flare_index).loc[current_time, self.ordinal_label_type]
+        ordinal_label = _map_goes_class(raw_ord)
         return (
             x,
             torch.tensor(target, dtype=torch.float32),
             torch.tensor(ordinal_label, dtype=torch.long),
-            current_time.value,
+            int(current_time.value),
         )
 
-    def _get_valid_indices(self):
+    def _get_valid_indices(self) -> None:
         time_deltas = pd.to_timedelta(self.input_time_delta, unit="min")
-        idx = self.index.index
+        idx = cast(pd.DatetimeIndex, self.index.index)
 
         valid_mask = np.ones(len(idx), dtype=bool)
         for dt in time_deltas:
             required_times = idx + dt
-            has_required_time = required_times.isin(idx)
+            has_required_time = np.asarray(required_times.isin(idx), dtype=bool)
             valid_mask = valid_mask & has_required_time
 
-        # Get timestamps that have valid input sequences
         valid_sequence_timestamps = idx[valid_mask]
-
-        # Keep only timestamps that are ALSO in flare_index
-        # This assumes both indices are DatetimeIndex
-        final_valid_timestamps = valid_sequence_timestamps.intersection(
-            self.flare_index.index
+        flare_idx = cast(pd.DatetimeIndex, self.flare_index.index)
+        final_valid_timestamps = cast(
+            pd.DatetimeIndex,
+            cast(Any, valid_sequence_timestamps).intersection(flare_idx),
+        )
+        self.valid_timestamps = sorted(
+            cast(list[pd.Timestamp], final_valid_timestamps.tolist())
         )
 
-        self.valid_timestamps = sorted(final_valid_timestamps)
-
-    def transform(self, data):
-        """Applies transformations and scaling to the input image.
-
-        Args:
-            data: Input image tensor.
-
-        Returns:
-            Transformed and scaled image tensor.
-        """
+    def transform(self, data: torch.Tensor) -> torch.Tensor:
+        """Apply augmentations, limb masking, and scaling to an input image tensor."""
         data = data.float()
-
-        # Apply Augmentation (Only if defined)
         if hasattr(self, "augment") and self.augment is not None:
-            data = self.augment(data)
+            data = cast(torch.Tensor, self.augment(data))
 
-        data = data * self.limb_mask + 127.5 * (
-            1 - self.limb_mask
-        )  # limb regions become zero after the norm
+        limb_mask = torch.as_tensor(self.limb_mask, dtype=data.dtype, device=data.device)
+        data = data * limb_mask + 127.5 * (1.0 - limb_mask)
         scaled = data * self.scaler_mul
         shift = scaled + self.scaler_shift
-
         return shift / self.scaler_div
 
-    def transform_target(self, target):
-        """Applies normalization to the target label.
-
-        Args:
-            target: Raw target value.
-
-        Returns:
-            Normalized target value.
-        """
+    def transform_target(self, target: Any) -> float:
+        """Apply normalization to the regression target label."""
         match self.target_norm_type:
             case "log":
-                if target == 0:
-                    print("target is zero?")
-                return np.log10(target) + 9
+                numeric = float(target)
+                if numeric == 0.0:
+                    lgr_logger.warning("target is zero?")
+                return float(np.log10(numeric) + 9.0)
+            case _:
+                raise ValueError(
+                    f"Unknown target_norm_type: '{self.target_norm_type}'. Expected 'log'."
+                )
 
 
-class FlareSuryaBenchDataset(Dataset):
-    """Dataset for solar flare regression/classification using surya-bench data.
+class FlareSuryaBenchDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]]):
+    """Dataset for solar flare regression/classification using surya-bench data."""
 
-    Loads sequences of HMI magnetogram images from a Zarr store and pairs them
-    with flare intensity labels for regression or binary classification tasks.
-
-    Args:
-        input_zarr_path: Path to the root Zarr store containing year groups.
-        input_time_delta: List of time offsets (in minutes) for the input sequence.
-            e.g. [-10, 0] loads two frames: 10 minutes before and at current_time.
-        input_stat_path: Path to the YAML file containing dataset mean and std statistics.
-        flare_index_path: Path to the CSV file containing flare labels with a
-            'timestamp' column and one or more label columns.
-        limb_mask_path: Path to the NPY file containing the solar limb mask (512x512).
-        scaler_mul: Multiplicative scaler applied during preprocessing.
-        scaler_shift: Shift scaler applied during preprocessing.
-        scaler_div: Divisive scaler applied during preprocessing.
-        label_type: Column name in flare_index for the target label.
-        target_norm_type: Normalization strategy for the target label.
-            'log'        — log10(target) + 9, returns float.
-            'binary'     — casts existing 0/1 column to int, returns long.
-            'multi_class'— maps GOES class strings to 0-4 int, returns long.
-        phase: Dataset phase, one of 'train', 'val', or 'test'.
-            Training phase applies random augmentations.
-
-    Attributes:
-        years: Sorted list of year group strings found in the Zarr store.
-        index_timestamps: Flat DatetimeIndex of all available image timestamps.
-        input_time_delta: List of time offsets (minutes) for the input sequence.
-        stats: Loaded data statistics (mean, std) from the YAML file.
-        limb_mask: Solar limb mask array of shape (512, 512).
-        label_type: Column name for the target label.
-        target_norm_type: Normalization strategy for the target label.
-        phase: Dataset phase ('train', 'val', or 'test').
-        flare_index: DataFrame of flare labels indexed by timestamp.
-        augment: Augmentation pipeline for training, or None for val/test.
-        valid_timestamps: Sorted list of timestamps that have both a complete
-            input sequence and a matching entry in flare_index.
-    """
+    valid_timestamps: list[pd.Timestamp]
 
     def __init__(
         self,
@@ -417,7 +333,7 @@ class FlareSuryaBenchDataset(Dataset):
         filter_numeric_target_column: str = "max_intensity",
         fq_max_intensity: float | None = None,
         excluded_goes_classes: tuple[str, ...] = (),
-    ):
+    ) -> None:
         super().__init__()
         self.channels = list(channels) if channels is not None else None
         self.channel = channel
@@ -428,31 +344,27 @@ class FlareSuryaBenchDataset(Dataset):
         self.require_per_channel_stats = require_per_channel_stats
         self.apply_limb_mask = apply_limb_mask
         self.limb_mask_channels = {
-            str(channel).lower() for channel in (limb_mask_channels or [])
+            str(ch).lower() for ch in (limb_mask_channels or [])
         }
         self.limb_mask_channel_prefixes = tuple(
             str(prefix).lower() for prefix in (limb_mask_channel_prefixes or [])
         )
 
-        # Find year groups from Zarr store
         self.years = discover_surya_year_groups(input_zarr_path)
 
-        # Open each year group as a lazy xarray DataArray
         self._arrays: dict[str, xr.DataArray] = {}
         for year in self.years:
-            ds = open_surya_year_dataset(input_zarr_path, year)
-
-            # Support the new stacked Zarr structure
+            ds = cast(xr.Dataset, open_surya_year_dataset(input_zarr_path, year))
             stacked_name = next(
                 (name for name, value in ds.data_vars.items() if "channel" in value.dims),
                 None,
             )
             if stacked_name is not None:
-                da = ds[stacked_name]
+                da: Any = ds[stacked_name]
                 if "channel_names" in da.attrs:
                     da = da.assign_coords(channel=da.attrs["channel_names"])
 
-                available_channels = [str(value) for value in da.coords["channel"].values]
+                available_channels = [str(value) for value in da.coords["channel"].to_numpy()]
                 if self.channels is None:
                     self.channels = available_channels
                     lgr_logger.info(
@@ -466,21 +378,19 @@ class FlareSuryaBenchDataset(Dataset):
                         f"{sorted(missing_channels)}. Available: {available_channels}."
                     )
                 da = da.sel(channel=selected_channels)
-
-                # Ensure the time dimension is named 'timestep'
                 if "time" in da.dims:
                     da = da.rename({"time": "timestep"})
-
-                self._arrays[year] = da
+                self._arrays[year] = cast(xr.DataArray, da)
             else:
-                # Fallback to old format
                 if self.channels is None:
-                    self.channels = list(ds.data_vars)
+                    self.channels = [str(k) for k in ds.data_vars]
                     lgr_logger.info(
                         f"Auto-selected Zarr variables in stored order: {self.channels}"
                     )
                 selected_channels = self.channels
-                missing_channels = set(selected_channels).difference(ds.data_vars)
+                missing_channels = set(selected_channels).difference(
+                    str(k) for k in ds.data_vars
+                )
                 if missing_channels:
                     raise ValueError(
                         f"Zarr group {year} is missing requested channels: "
@@ -497,17 +407,17 @@ class FlareSuryaBenchDataset(Dataset):
             raise ValueError(
                 f"Expected {self.expected_channels} input channels, found {channel_count}."
             )
-        spatial_shape = tuple(first_array.shape[-2:])
+        spatial_shape = tuple(int(dim) for dim in first_array.shape[-2:])
         if self.expected_image_size is not None and spatial_shape != self.expected_image_size:
             raise ValueError(
                 f"Expected image size {self.expected_image_size}, found {spatial_shape}."
             )
 
-        # Build flat index — single concatenated DatetimeIndex
-        index_timestamps = []
+        index_timestamps: list[pd.DatetimeIndex] = []
         for year, da in self._arrays.items():
-            if "timestep" in da.coords:
-                timestamps = pd.DatetimeIndex(da.coords["timestep"].values)
+            da_any: Any = da
+            if "timestep" in da_any.coords:
+                timestamps = pd.DatetimeIndex(da_any.coords["timestep"].to_numpy())
                 partition_timestamps = timestamps_in_surya_year_partition(
                     timestamps, year
                 )
@@ -521,6 +431,7 @@ class FlareSuryaBenchDataset(Dataset):
             else:
                 lgr_logger.warning("No 'timestep' coordinates found in Zarr store!")
                 index_timestamps.append(pd.DatetimeIndex(range(len(da))))
+
         all_timestamps = pd.DatetimeIndex(np.concatenate(index_timestamps))
         self.index_timestamps = unambiguous_surya_timestamps(all_timestamps)
         ambiguous_count = len(all_timestamps) - len(self.index_timestamps)
@@ -531,86 +442,74 @@ class FlareSuryaBenchDataset(Dataset):
             )
 
         self.input_time_delta = input_time_delta
-        self.stats = OmegaConf.load(input_stat_path)
-        self.limb_mask = np.load(limb_mask_path)
+        self.stats: Any = OmegaConf.load(input_stat_path)
+        self.limb_mask: np.ndarray[Any, Any] = cast(np.ndarray[Any, Any], np.load(limb_mask_path))
         if self.limb_mask.shape != spatial_shape:
             raise ValueError(
                 f"Limb mask shape {self.limb_mask.shape} does not match image size "
                 f"{spatial_shape}."
             )
+        assert self.channels is not None
         self._mask_channel_flags = np.asarray(
             [
                 self.apply_limb_mask
-                or channel.lower() in self.limb_mask_channels
-                or channel.lower().startswith(self.limb_mask_channel_prefixes)
-                for channel in self.channels
+                or ch.lower() in self.limb_mask_channels
+                or ch.lower().startswith(self.limb_mask_channel_prefixes)
+                for ch in self.channels
             ],
             dtype=bool,
         )
         if (
             not self.apply_limb_mask
             and (self.limb_mask_channels or self.limb_mask_channel_prefixes)
-            and not self._mask_channel_flags.any()
+            and not bool(self._mask_channel_flags.any())
         ):
             raise ValueError(
                 "The configured selective limb-mask policy did not match any "
                 f"input channels: {self.channels}."
             )
+
         self.label_type = label_type
         self.target_norm_type = target_norm_type
         self.phase = phase
         self.ordinal_label_type = ordinal_label_type
 
-        raw_flare_index = pd.read_csv(flare_index_path)
-        self.flare_index = filter_ocqr_flare_rows(
+        raw_flare_index = _read_csv_df(flare_index_path)
+        filtered = filter_ocqr_flare_rows(
             raw_flare_index,
             ordinal_label_column=ordinal_label_type,
             numeric_target_column=filter_numeric_target_column,
             fq_max_intensity=fq_max_intensity,
             excluded_goes_classes=excluded_goes_classes,
         )
-        excluded_count = len(raw_flare_index) - len(self.flare_index)
+        excluded_count = len(raw_flare_index) - len(filtered)
         if excluded_count:
             lgr_logger.info(
                 f"{self.phase}: excluded {excluded_count} rows using the "
                 "configured OCQR retained-population rule."
             )
-        self.flare_index["timestamp"] = pd.to_datetime(self.flare_index["timestamp"])
-        self.flare_index.set_index("timestamp", inplace=True)
-        self.flare_index.sort_index(inplace=True)
+        self.flare_index = _index_by_timestamp(filtered)
 
         self._get_valid_indices()
-        lgr_logger.info(f"{self.phase} instances: {self.__len__()}")
+        lgr_logger.info(f"{self.phase} instances: {len(self)}")
 
-    def get_by_timestamp(self, timestamp: str | pd.Timestamp) -> np.ndarray:
-        """Fetch a single HMI image by its exact timestamp.
-
-        Args:
-            timestamp: Timestamp string (e.g. '2015-06-21 12:00:00') or pd.Timestamp.
-
-        Returns:
-            Image array of shape (C, H, W) as float32.
-
-        Raises:
-            KeyError: If the year of the timestamp is not loaded in this dataset.
-        """
+    def get_by_timestamp(self, timestamp: str | pd.Timestamp) -> np.ndarray[Any, Any]:
+        """Fetch a single HMI image by its exact timestamp."""
         ts = pd.Timestamp(timestamp)
+        if bool(cast(Any, pd).isna(ts)):
+            raise ValueError(f"Invalid timestamp: {timestamp!r}")
+        assert isinstance(ts, pd.Timestamp)
         year = str(ts.year)
         if year not in self._arrays:
             raise KeyError(f"Year {year} not loaded in this dataset.")
-        image = self._arrays[year].sel(timestep=ts)
+        image = cast(xr.DataArray, cast(Any, self._arrays[year]).sel(timestep=ts))
         return self._canonicalize_frame(image, timestamp=ts)
 
     @staticmethod
-    def _canonicalize_frame(image: xr.DataArray, *, timestamp: pd.Timestamp) -> np.ndarray:
-        """Return one selected Surya frame in ``(channel, height, width)`` order.
-
-        A scalar xarray selection normally removes its temporal dimension. It
-        can retain a singleton temporal axis, however, depending on the Zarr
-        index layout. Standardization is per channel, so forwarding that axis
-        as the leading dimension would incorrectly make a 13-channel image
-        look like a one-channel image.
-        """
+    def _canonicalize_frame(
+        image: xr.DataArray, *, timestamp: pd.Timestamp
+    ) -> np.ndarray[Any, Any]:
+        """Return one selected Surya frame in ``(channel, height, width)`` order."""
         for time_dim in ("timestep", "time"):
             if time_dim not in image.dims:
                 continue
@@ -626,98 +525,77 @@ class FlareSuryaBenchDataset(Dataset):
             raise ValueError(
                 f"Surya frame at {timestamp} has no channel dimension: {image.dims}."
             )
-        spatial_dims = [dim for dim in image.dims if dim != "channel"]
+        spatial_dims = [str(dim) for dim in image.dims if dim != "channel"]
         if len(spatial_dims) != 2:
             raise ValueError(
                 f"Expected two spatial dimensions for Surya frame at {timestamp}, "
                 f"found {spatial_dims}."
             )
-        return image.transpose("channel", *spatial_dims).values.astype(np.float32)
+        return np.asarray(
+            image.transpose("channel", *spatial_dims).to_numpy(), dtype=np.float32
+        )
 
     def __len__(self) -> int:
-        """Returns the number of valid samples in the dataset.
-
-        Returns:
-            Number of valid timestamps.
-        """
+        """Return the number of valid samples in the dataset."""
         return len(self.valid_timestamps)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
-        """Returns a single sample from the dataset.
-
-        Args:
-            idx: Index of the sample.
-
-        Returns:
-            Tuple of:
-            x       — input tensor of shape (C, num_frames, H, W).
-                target  — scalar target tensor (float32 for 'log', long for 'binary').
-                Y_ord  — ordinal class read from the supplied flare-class field.
-                timestamp — int64 nanoseconds retained as sample provenance.
-        """
+        """Return ``(X, Z, Y_ord, timestamp)`` for one Surya sequence."""
         current_time = self.valid_timestamps[idx]
-
         required_times = [
-            current_time + pd.Timedelta(minutes=dt) for dt in self.input_time_delta
+            cast(pd.Timestamp, current_time + pd.Timedelta(minutes=dt))
+            for dt in self.input_time_delta
         ]
 
-        images = []
+        images: list[torch.Tensor] = []
         for t in required_times:
             img = self.get_by_timestamp(t)
             images.append(self.transform(img))
 
-        # (C, H, W) per frame → stack → (C, num_frames, H, W)
         x = torch.stack(images, dim=1).float()
-
-        raw_target = self.flare_index.loc[current_time, self.label_type]
+        raw_target = cast(float | str, self.flare_index.loc[current_time, self.label_type])
         target = self.transform_target(raw_target)
 
-        dtype = torch.long if self.target_norm_type in ["binary", "multi_class"] else torch.float32
-        if self.target_norm_type in ["binary", "multi_class"]:
+        dtype = (
+            torch.long
+            if self.target_norm_type in ("binary", "multi_class")
+            else torch.float32
+        )
+        if self.target_norm_type in ("binary", "multi_class"):
             ordinal_label = int(target)
         else:
-            ordinal_label = _map_goes_class(
-                self.flare_index.loc[current_time, self.ordinal_label_type]
-            )
+            raw_ord_surya: Any = cast(Any, self.flare_index).loc[current_time, self.ordinal_label_type]
+            ordinal_label = _map_goes_class(raw_ord_surya)
         return (
             x,
             torch.tensor(target, dtype=dtype),
             torch.tensor(ordinal_label, dtype=torch.long),
-            current_time.value,
+            int(current_time.value),
         )
 
     def _get_valid_indices(self) -> None:
-        """Builds self.valid_timestamps by filtering index_timestamps to only those
-        where every required input frame exists and a flare label is available.
-        """
+        """Build ``self.valid_timestamps`` from available frames and flare labels."""
         time_deltas = pd.to_timedelta(self.input_time_delta, unit="min")
         idx = self.index_timestamps
 
         valid_mask = np.ones(len(idx), dtype=bool)
         for dt in time_deltas:
             required_times = idx + dt
-            has_required_time = required_times.isin(idx)
+            has_required_time = np.asarray(required_times.isin(idx), dtype=bool)
             valid_mask = valid_mask & has_required_time
 
         valid_sequence_timestamps = idx[valid_mask]
-        final_valid_timestamps = valid_sequence_timestamps.intersection(
-            self.flare_index.index
+        flare_idx = cast(pd.DatetimeIndex, self.flare_index.index)
+        final_valid_timestamps = cast(
+            pd.DatetimeIndex,
+            cast(Any, valid_sequence_timestamps).intersection(flare_idx),
         )
-        self.valid_timestamps = sorted(final_valid_timestamps)
+        self.valid_timestamps = sorted(
+            cast(list[pd.Timestamp], final_valid_timestamps.tolist())
+        )
 
-    def transform(self, arr: np.ndarray) -> torch.Tensor:
-        """Applies signed log1p transform and standardization to an input image.
-
-        The signed log1p transform compresses the dynamic range of magnetogram
-        values while preserving the sign: f(x) = sign(x) * log1p(|x|).
-        The result is then standardized using the precomputed dataset mean and std.
-
-        Args:
-            arr: Input image array of shape (C, H, W), float32.
-
-        Returns:
-            Transformed image tensor of shape (C, H, W).
-        """
+    def transform(self, arr: np.ndarray[Any, Any]) -> torch.Tensor:
+        """Apply signed log1p transform and standardization to an input image."""
         arr_transformed = np.sign(arr) * np.log1p(np.abs(arr))
         mean = np.asarray(self.stats.mean, dtype=np.float32)
         std = np.asarray(self.stats.std, dtype=np.float32)
@@ -735,86 +613,48 @@ class FlareSuryaBenchDataset(Dataset):
                 f"got mean shape {mean.shape}, std shape {std.shape}, and "
                 f"{arr.shape[0]} channels."
             )
-        if not np.all(np.isfinite(mean)) or not np.all(np.isfinite(std)) or np.any(std <= 0):
+        if (
+            not bool(np.all(np.isfinite(mean)))
+            or not bool(np.all(np.isfinite(std)))
+            or bool(np.any(std <= 0))
+        ):
             raise ValueError("Input statistics must be finite and have positive standard deviations.")
         arr_normalized = (arr_transformed - mean) / std
-        if self._mask_channel_flags.any():
+        if bool(self._mask_channel_flags.any()):
             channel_masks = np.where(
                 self._mask_channel_flags[:, np.newaxis, np.newaxis],
                 self.limb_mask[np.newaxis, :, :],
                 1.0,
             )
             arr_normalized = arr_normalized * channel_masks
-        return torch.from_numpy(arr_normalized)
+        return torch.as_tensor(np.asarray(arr_normalized, dtype=np.float32))
 
     def transform_target(self, target: float | str) -> float | int:
-        """Applies normalization to the target label.
-
-        Args:
-            target: Raw target value from flare_index.
-
-        Returns:
-            For 'log'         — float: log10(target) + 9.
-            For 'binary'      — int: 0 or 1 (cast from existing binary column).
-            For 'multi_class' — int: 0-4 (maps GOES class).
-
-        Raises:
-            ValueError: If target_norm_type is not 'log', 'binary', or 'multi_class'.
-            ValueError: If target_norm_type is 'log' and target is zero.
-        """
+        """Apply normalization to the target label."""
         match self.target_norm_type:
             case "log":
-                if target == 0:
+                numeric = float(target)
+                if numeric == 0.0:
                     raise ValueError(
                         f"target is zero at — log10(0) is undefined. "
                         f"Check your flare_index for label_type='{self.label_type}'."
                     )
-                return np.log10(target) + 9
-
+                return float(np.log10(numeric) + 9.0)
             case "binary":
                 return int(target)
-
             case "multi_class":
-                if pd.isna(target) or target == "FQ":
+                if bool(cast(Any, pd).isna(target)) or target == "FQ":
                     return 0
-                target_str = str(target).upper()
-                return _map_goes_class(target_str)
-
+                return _map_goes_class(str(target).upper())
             case _:
                 raise ValueError(
                     f"Unknown target_norm_type: '{self.target_norm_type}'. "
-                    f"Expected 'log', 'binary', or 'multi_class'."
+                    "Expected 'log', 'binary', or 'multi_class'."
                 )
 
 
-class FlareSuryaClsDataset(HelioNetCDFDataset):
-    """Dataset for solar flare classification using Surya/SDO data.
-
-    This dataset extends HelioNetCDFDataset to include flare classification
-    labels from a flare index file.
-
-    Args:
-        sdo_data_root_path: Root directory for SDO data.
-        index_path: Path to the NetCDF index file.
-        flare_index_path: Path to the CSV file containing flare labels.
-        time_delta_input_minutes: List of time offsets for input.
-        time_delta_target_minutes: Time offset for the target.
-        n_input_timestamps: Number of input timestamps.
-        rollout_steps: Number of rollout steps.
-        scalers: Scalers for data normalization.
-        num_mask_aia_channels: Number of AIA channels to mask.
-        drop_hmi_probability: Probability of dropping HMI data.
-        use_latitude_in_learned_flow: Whether to use latitude in learned flow.
-        channels: List of channels to use.
-        phase: Dataset phase ('train', 'val', or 'test').
-        pooling: Pooling factor.
-        random_vert_flip: Whether to apply random vertical flip.
-
-    Attributes:
-        flare_index: Flare labels index.
-        valid_indices: List of valid timestamps.
-        adjusted_length: Number of valid samples.
-    """
+class FlareSuryaClsDataset(_HelioNetCDFBase):
+    """Dataset for solar flare classification using Surya/SDO data."""
 
     def __init__(
         self,
@@ -825,21 +665,16 @@ class FlareSuryaClsDataset(HelioNetCDFDataset):
         time_delta_target_minutes: int,
         n_input_timestamps: int,
         rollout_steps: int,
-        scalers=None,
-        num_mask_aia_channels=0,
-        drop_hmi_probability=0,
-        use_latitude_in_learned_flow=False,
+        scalers: Any = None,
+        num_mask_aia_channels: int = 0,
+        drop_hmi_probability: float = 0.0,
+        use_latitude_in_learned_flow: bool = False,
         channels: list[str] | None = None,
-        phase="train",
+        phase: str = "train",
         pooling: int | None = None,
         random_vert_flip: bool = False,
-    ):
-        self.flare_index = pd.read_csv(flare_index_path)
-        self.flare_index["timestamp"] = pd.to_datetime(
-            self.flare_index["timestamp"]
-        ).values.astype("datetime64[ns]")
-        self.flare_index.set_index("timestamp", inplace=True)
-        self.flare_index.sort_index(inplace=True)
+    ) -> None:
+        self.flare_index = _index_by_timestamp(_read_csv_df(flare_index_path))
 
         super().__init__(
             sdo_data_root_path=sdo_data_root_path,
@@ -861,42 +696,11 @@ class FlareSuryaClsDataset(HelioNetCDFDataset):
         self.valid_indices = self.filter_valid_indices()
         self.adjusted_length = len(self.valid_indices)
 
-    def filter_valid_indices(self) -> list:
-        """Filters timestamps to include only those present in the flare index.
-
-        Returns:
-            List of valid timestamps.
-        """
+    def filter_valid_indices(self) -> list[Any]:
+        """Filter timestamps to include only those present in the flare index."""
         valid_indices = super().filter_valid_indices()
+        return [t for t in valid_indices if t in self.flare_index.index]
 
-        valid_indices = [t for t in valid_indices if t in self.flare_index.index]
-
-        return valid_indices
-
-    def __len__(self):
-        """Returns the number of samples in the dataset.
-
-        Returns:
-            The adjusted length of the dataset.
-        """
+    def __len__(self) -> int:
+        """Return the adjusted length of the dataset."""
         return self.adjusted_length
-
-
-@hydra.main(config_path="../../configs/", config_name="alexnet_helioviewer_config.yaml")
-def main(cfg):
-    FlareHelioviewerRegDataset(
-        task=cfg.experiment.task,
-        index_path=cfg.data.index_path.train,
-        input_time_delta=cfg.data.input_time_delta,
-        input_stat_path=cfg.data.input_stat_path,
-        limb_mask_path=cfg.data.limb_mask_path,
-        scaler_mul=cfg.data.scaler_mul,
-        scaler_shift=cfg.data.scaler_shift,
-        scaler_div=cfg.data.scaler_div,
-        label_type=cfg.data.label_type,
-        phase="training",
-    )
-
-
-if __name__ == "__main__":
-    main()

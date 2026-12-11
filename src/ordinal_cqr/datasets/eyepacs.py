@@ -1,50 +1,49 @@
+from __future__ import annotations
+
+from collections.abc import Callable
 from pathlib import Path
 
 import torch
 from PIL import Image
 from torch.utils.data import Dataset
+from torchvision.transforms import functional as tvf  # pyright: ignore[reportMissingTypeStubs]
 
 
-class EyePACSDataset(Dataset):
-    """
-    EyePACS Dataset for Diabetic Retinopathy.
+class EyePACSDataset(Dataset[tuple[torch.Tensor, torch.Tensor, torch.Tensor]]):
+    """EyePACS Dataset for Diabetic Retinopathy.
+
     Emits canonical ``(X, Z, Y_ord)`` batches. EyePACS has no separate numeric
     measurement, so continuous mode uses the floating class-index embedding.
     """
+
     def __init__(
         self,
         data_dir: str,
         image_paths: list[str],
         labels: list[int],
         label_type: str = "ordinal",
-        transform=None,
-    ):
-        """
-        Args:
-            data_dir: Base directory containing the images.
-            image_paths: List of relative image filenames (e.g., '10_left.jpeg').
-            labels: List of integer labels corresponding to the images.
-            label_type: "ordinal" (returns discrete class integer) or "continuous" (returns float).
-            transform: PyTorch vision transforms.
-        """
+        transform: Callable[[Image.Image], torch.Tensor] | None = None,
+    ) -> None:
         self.data_dir = Path(data_dir)
         self.image_paths = image_paths
         self.labels = labels
         self.label_type = label_type
         self.transform = transform
 
-    def __len__(self):
+    def __len__(self) -> int:
         return len(self.image_paths)
 
-    def __getitem__(self, idx):
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         img_name = self.image_paths[idx]
         img_path = self.data_dir / img_name
         label = self.labels[idx]
-        
-        image = Image.open(img_path).convert("RGB")
-        
-        if self.transform:
-            image = self.transform(image)
+
+        pil_image = Image.open(img_path).convert("RGB")
+        tensor_image = (
+            self.transform(pil_image)
+            if self.transform is not None
+            else tvf.to_tensor(pil_image)  # pyright: ignore[reportUnknownMemberType]
+        )
 
         if self.label_type == "continuous":
             target = torch.tensor(float(label), dtype=torch.float32)
@@ -53,7 +52,5 @@ class EyePACSDataset(Dataset):
         else:
             raise ValueError(f"Unknown label_type: {self.label_type}")
 
-        # Add dummy time dimension (C, T, H, W) to match model expectations
-        image = image.unsqueeze(1)
-
-        return image, target, torch.tensor(label, dtype=torch.long)
+        # Add dummy time dimension (C, T, H, W) to match model expectations.
+        return tensor_image.unsqueeze(1), target, torch.tensor(label, dtype=torch.long)

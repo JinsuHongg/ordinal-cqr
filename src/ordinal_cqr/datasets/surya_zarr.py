@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-import pandas as pd
+import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 
 
 def _has_zarr_metadata(path: Path) -> bool:
@@ -36,9 +36,10 @@ def discover_surya_year_groups(zarr_path: str | Path) -> list[str]:
 
     # Preserve compatibility with conventional root-group stores.
     try:
-        import zarr
+        import zarr  # pyright: ignore[reportMissingTypeStubs]
 
-        return sorted(zarr.open_group(str(root), mode="r").group_keys(), key=int)
+        group = cast(Any, zarr).open_group(str(root), mode="r")
+        return sorted((str(k) for k in group.group_keys()), key=int)
     except Exception as exc:
         raise ValueError(
             f"Could not find numeric Surya year groups under {root}. "
@@ -81,7 +82,7 @@ def open_surya_year_dataset(
     store_path = surya_year_store_path(zarr_path, year)
     if consolidated is None:
         consolidated = (store_path / ".zmetadata").is_file()
-    return xr.open_zarr(
+    return cast(Any, xr).open_zarr(
         store_path,
         chunks=chunks,
         consolidated=consolidated,
@@ -95,14 +96,14 @@ def consolidate_surya_year_metadata(zarr_path: str | Path) -> list[Path]:
     Image chunks are not rewritten. This should run only after conversion has
     finished, and should be rerun whenever array metadata or attributes change.
     """
-    import zarr
+    import zarr  # pyright: ignore[reportMissingTypeStubs]
 
     stores = [
         surya_year_store_path(zarr_path, year)
         for year in discover_surya_year_groups(zarr_path)
     ]
     for store_path in stores:
-        zarr.consolidate_metadata(str(store_path))
+        cast(Any, zarr).consolidate_metadata(str(store_path))
     return stores
 
 
@@ -114,10 +115,10 @@ def unambiguous_surya_timestamps(timestamps: Any) -> pd.DatetimeIndex:
     selected arbitrarily or counted multiple times in normalization statistics.
     """
     index = pd.DatetimeIndex(timestamps)
-    return index[~index.duplicated(keep=False)]
+    return cast(pd.DatetimeIndex, index[~index.duplicated(keep=False)])  # pyright: ignore[reportUnknownMemberType]
 
 
 def timestamps_in_surya_year_partition(timestamps: Any, year: str | int) -> pd.DatetimeIndex:
     """Return timestamps that can be retrieved from their calendar-year group."""
     index = pd.DatetimeIndex(timestamps)
-    return index[index.year == int(year)]
+    return cast(pd.DatetimeIndex, index[index.year == int(year)])

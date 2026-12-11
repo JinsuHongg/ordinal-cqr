@@ -1,9 +1,10 @@
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
-import pandas as pd
+import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import pytest
-import zarr
+import zarr  # pyright: ignore[reportMissingTypeStubs]
 
 from ordinal_cqr.datasets.surya_zarr import (
     consolidate_surya_year_metadata,
@@ -31,7 +32,7 @@ def test_rejects_store_without_valid_year_groups(tmp_path: Path) -> None:
 
 
 def test_filters_all_frames_at_ambiguous_timestamps() -> None:
-    timestamps = pd.to_datetime(
+    timestamps = pd.DatetimeIndex(
         ["2010-01-01", "2010-01-01", "2010-02-01", "2010-03-01", "2010-03-01"]
     )
 
@@ -41,7 +42,7 @@ def test_filters_all_frames_at_ambiguous_timestamps() -> None:
 
 
 def test_filters_timestamps_stored_under_the_wrong_year_partition() -> None:
-    timestamps = pd.to_datetime(["2010-12-31 23:00", "2011-01-01 00:00"])
+    timestamps = pd.DatetimeIndex(["2010-12-31 23:00", "2011-01-01 00:00"])
 
     result = timestamps_in_surya_year_partition(timestamps, "2010")
 
@@ -50,7 +51,7 @@ def test_filters_timestamps_stored_under_the_wrong_year_partition() -> None:
 
 def _write_zero_filled_year_store(root: Path, year: str = "2024") -> Path:
     store = root / year / "dataset"
-    group = zarr.open_group(str(store), mode="w")
+    group = cast(Any, zarr).open_group(str(store), mode="w")
     images = group.create_dataset(
         "images",
         shape=(1, 1, 2, 2),
