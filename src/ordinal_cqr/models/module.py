@@ -1,4 +1,9 @@
+from collections.abc import Mapping
+from typing import Any, cast
+
 import torch
+from loguru import logger as lgr_logger
+from omegaconf import DictConfig, OmegaConf
 from torch import nn
 from torchmetrics.regression import R2Score
 
@@ -16,253 +21,189 @@ from .backbone import (
 )
 from .base import BaseModule
 
+ConfigDict = DictConfig | Mapping[str, Any]
+
+
+def _to_plain_dict(config: ConfigDict | None) -> dict[str, Any]:
+    """Convert an OmegaConf or mapping configuration into a plain dict."""
+    if config is None:
+        return {}
+    if isinstance(config, DictConfig):
+        resolved = OmegaConf.to_container(config, resolve=True)
+        return cast(dict[str, Any], resolved) if isinstance(resolved, dict) else {}
+    return dict(config)
+
 
 class ResNetMCD(BaseModule):
-    """ResNet with Monte Carlo Dropout for uncertainty estimation.
+    """ResNet with Monte Carlo Dropout for uncertainty estimation."""
 
-    This model performs multiple forward passes with dropout enabled during
-    inference to estimate predictive uncertainty.
-
-    Args:
-        model_type: Type of ResNet backbone (e.g., 'resnet18', 'resnet34').
-        module_dict: Configuration for the MCDropout module.
-        base_model_dict: Configuration for the base regressor.
-        loss_type: Type of loss function to use (e.g., 'mse').
-        optimizer_dict: Configuration for the optimizer.
-        scheduler_dict: Configuration for the learning rate scheduler.
-
-    Attributes:
-        num_forwards: Number of MC forward passes during prediction.
-        base_model: The underlying ResNet regressor.
-        loss_fn: The loss function used for training.
-        train_r2: R2 score metric for training.
-        val_r2: R2 score metric for validation.
-    """
+    base_model: nn.Module
+    loss_fn: nn.Module
 
     def __init__(
         self,
-        model_type,
-        module_dict,
-        base_model_dict,
-        loss_type,
-        optimizer_dict,
-        scheduler_dict,
-    ):
+        model_type: str,
+        module_dict: ConfigDict,
+        base_model_dict: ConfigDict,
+        loss_type: str,
+        optimizer_dict: ConfigDict,
+        scheduler_dict: ConfigDict,
+    ) -> None:
         super().__init__(optimizer_dict=optimizer_dict, scheduler_dict=scheduler_dict)
         self.save_hyperparameters()
-        self.num_forwards = module_dict.get("num_forwards", 100)
+        mod_cfg = _to_plain_dict(module_dict)
+        base_cfg = _to_plain_dict(base_model_dict)
+        self.num_forwards = int(mod_cfg.get("num_forwards", 100))
 
         match model_type:
             case "resnet34":
                 self.base_model = ResNet34Regressor(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
+                    in_channels=int(base_cfg["in_channels"]),
+                    time_steps=int(base_cfg["time_steps"]),
                     num_classes=1,
-                    dropout=base_model_dict.p_drop,
+                    dropout=float(base_cfg["p_drop"]),
                 )
-
             case "resnet18":
                 self.base_model = ResNet18Regressor(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
+                    in_channels=int(base_cfg["in_channels"]),
+                    time_steps=int(base_cfg["time_steps"]),
                     num_classes=1,
-                    dropout=base_model_dict.p_drop,
+                    dropout=float(base_cfg["p_drop"]),
                 )
+            case _:
+                raise ValueError(f"Unsupported model_type: {model_type}")
 
         match loss_type:
             case "mse":
                 self.loss_fn = nn.MSELoss()
+            case _:
+                raise ValueError(f"Unsupported loss_type: {loss_type}")
 
         self.train_r2 = R2Score()
         self.val_r2 = R2Score()
 
-    def forward(self, x):
-        """Forward pass of the model.
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass of the model."""
+        return cast(torch.Tensor, self.base_model(x))
 
-        Args:
-            x: Input tensor.
-
-        Returns:
-            Model output.
-        """
-        # Standard forward pass
-        return self.base_model(x)
-
-    def predict_step(self, batch, batch_idx):
-        """Custom prediction step for MC Dropout.
-
-        This runs multiple forward passes with dropout enabled to calculate
-        mean and standard deviation of predictions.
-
-        Args:
-            batch: The input batch.
-            batch_idx: Index of the batch.
-
-        Returns:
-            A dictionary containing 'mean' and 'std' of predictions.
-        """
+    def predict_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> dict[str, torch.Tensor]:
+        """Custom prediction step for MC Dropout."""
         x = batch[0]
-
-        # Enable Dropout manually
         self.base_model.train()
-
-        # Freeze BatchNorm layers to keep stats stable
         for module in self.base_model.modules():
             if isinstance(module, (nn.BatchNorm2d, nn.BatchNorm1d)):
                 module.eval()
 
-        # Run N forward passes
-        mc_predictions = []
+        mc_samples: list[torch.Tensor] = []
         for _ in range(self.num_forwards):
             with torch.no_grad():
-                pred = self.base_model(x)
-                mc_predictions.append(pred)
+                mc_samples.append(cast(torch.Tensor, self.base_model(x)))
 
-        # Shape: [Num_Forwards, Batch, 1]
-        mc_predictions = torch.stack(mc_predictions)
-
-        # Calculate Statistics
-        mean_pred = mc_predictions.mean(dim=0)  # [Batch, 1]
-        std_pred = mc_predictions.std(dim=0)  # [Batch, 1]
-
-        # Return dict for easy analysis later
+        stacked = torch.stack(mc_samples)
         return {
-            "mean": mean_pred,
-            "std": std_pred,
-            # "raw_samples": mc_predictions
+            "mean": stacked.mean(dim=0),
+            "std": stacked.std(dim=0),
         }
 
-    def training_step(self, batch, batch_idx):
-        """Training step.
-
-        Args:
-            batch: The input batch.
-            batch_idx: Index of the batch.
-
-        Returns:
-            The calculated loss.
-        """
-        # Standard training loop
+    def training_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
+        """Compute training loss and update R2."""
         x, y = batch[0], batch[1]
         y_hat = self(x)
-        loss = self.loss_fn(y_hat.view(-1), y)
+        loss = cast(torch.Tensor, self.loss_fn(y_hat.view(-1), y))
         self.train_r2(y_hat, y)
         self.log("train_loss", loss, prog_bar=True, sync_dist=True)
         self.log("train_r2", self.train_r2, on_step=False, on_epoch=True, prog_bar=True)
         return loss
 
-    def validation_step(self, batch, batch_idx):
-        """Validation step.
-
-        Args:
-            batch: The input batch.
-            batch_idx: Index of the batch.
-        """
+    def validation_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
+        """Compute validation loss and update R2."""
         x, y = batch[0], batch[1]
         y_hat = self(x)
-        loss = self.loss_fn(y_hat.view(-1), y)
+        loss = cast(torch.Tensor, self.loss_fn(y_hat.view(-1), y))
         self.val_r2(y_hat, y)
         self.log("val_loss", loss, prog_bar=True, sync_dist=True)
         self.log("val_r2", self.val_r2, on_step=False, on_epoch=True, prog_bar=True)
+        return loss
 
 
 class ResNetQR(BaseModule):
-    """ResNet with Quantile Regression for uncertainty estimation.
+    """ResNet with Quantile Regression for uncertainty estimation."""
 
-    This model predicts multiple quantiles of the target distribution to
-    provide prediction intervals.
-
-    Args:
-        model_type: Type of ResNet backbone (e.g., 'resnet18', 'resnet34').
-        base_model_dict: Configuration for the base regressor.
-        optimizer_dict: Configuration for the optimizer.
-        scheduler_dict: Configuration for the learning rate scheduler.
-        module_dict: Configuration for the Quantile Regression module.
-
-    Attributes:
-        quantiles: List of quantiles to predict.
-        loss_fn: Pinball loss function.
-        median_idx: Index of the 0.5 quantile.
-        train_r2: R2 score metric for training.
-        val_r2: R2 score metric for validation.
-        base_model: The underlying ResNet regressor.
-    """
+    base_model: nn.Module
+    quantiles: list[float]
+    validation_diagnostics: PerClassQRValidationMetrics | None
 
     def __init__(
         self,
-        model_type,
-        base_model_dict,
-        optimizer_dict,
-        scheduler_dict,
-        module_dict,
-    ):
+        model_type: str,
+        base_model_dict: ConfigDict,
+        optimizer_dict: ConfigDict,
+        scheduler_dict: ConfigDict,
+        module_dict: ConfigDict,
+    ) -> None:
         super().__init__(optimizer_dict=optimizer_dict, scheduler_dict=scheduler_dict)
         self.save_hyperparameters()
-        self.quantiles = module_dict.get("quantiles", [0.025, 0.5, 0.975])
+        mod_cfg = _to_plain_dict(module_dict)
+        base_cfg = _to_plain_dict(base_model_dict)
 
-        # Initialize Loss
+        raw_quantiles = cast(list[Any], mod_cfg.get("quantiles", [0.025, 0.5, 0.975]))
+        self.quantiles = [float(q) for q in raw_quantiles]
         self.loss_fn = PinballLoss(quantiles=self.quantiles)
-        diagnostics = module_dict.get("validation_diagnostics", {})
+
+        diagnostics = cast(dict[str, Any], mod_cfg.get("validation_diagnostics") or {})
         self.validation_diagnostics = None
-        if diagnostics.get("enabled", False):
+        if bool(diagnostics.get("enabled", False)):
             self.validation_diagnostics = PerClassQRValidationMetrics(
                 quantiles=self.quantiles,
                 num_classes=int(diagnostics["num_classes"]),
             )
 
-        # find median index
         try:
             self.median_idx = self.quantiles.index(0.5)
         except ValueError:
-            # Fallback: if 0.5 isn't in list, use the middle column
             self.median_idx = len(self.quantiles) // 2
-            print(
-                "Warning: 0.5 quantile not found. Using index",
-                self.median_idx,
-                "for R2.",
+            lgr_logger.warning(
+                f"0.5 quantile not found. Using index {self.median_idx} for R2."
             )
 
         self.train_r2 = R2Score()
         self.val_r2 = R2Score()
 
+        weights_raw = base_cfg.get("weights")
+        weights = str(weights_raw) if weights_raw is not None else None
         match model_type:
             case "resnet34":
                 self.base_model = ResNet34Regressor(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
+                    in_channels=int(base_cfg["in_channels"]),
+                    time_steps=int(base_cfg["time_steps"]),
                     num_classes=len(self.quantiles),
-                    dropout=base_model_dict.p_drop,
+                    dropout=float(base_cfg["p_drop"]),
                 )
             case "resnet18":
                 self.base_model = ResNet18Regressor(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
+                    in_channels=int(base_cfg["in_channels"]),
+                    time_steps=int(base_cfg["time_steps"]),
                     num_classes=len(self.quantiles),
-                    dropout=base_model_dict.p_drop,
-                    weights=base_model_dict.get("weights"),
+                    dropout=float(base_cfg["p_drop"]),
+                    weights=weights,
                 )
+            case _:
+                raise ValueError(f"Unsupported model_type: {model_type}")
 
-    def forward(self, x):
-        """Forward pass of the model.
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass producing quantile predictions."""
+        return cast(torch.Tensor, self.base_model(x))
 
-        Args:
-            x: Input tensor.
-
-        Returns:
-            Model output containing predicted quantiles.
-        """
-        return self.base_model(x)
-
-    def training_step(self, batch, batch_idx):
-        """Training step.
-
-        Args:
-            batch: The input batch.
-            batch_idx: Index of the batch.
-
-        Returns:
-            The calculated loss.
-        """
+    def training_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
+        """Compute pinball loss and training R2."""
         x, z = batch[0], batch[1]
         preds = self(x)
         z = z.view(-1).to(dtype=preds.dtype)
@@ -272,17 +213,10 @@ class ResNetQR(BaseModule):
         self.log("train_loss", loss, prog_bar=True, sync_dist=True)
         return loss
 
-    def validation_step(self, batch, batch_idx):
-        """Validation step.
-
-        Args:
-            batch: The input batch.
-            batch_idx: Index of the batch.
-
-        Returns:
-            The calculated loss.
-        """
-        # Lightning sets .eval() automatically here
+    def validation_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
+        """Compute validation pinball loss, R2, and optional per-class diagnostics."""
         x, z = batch[0], batch[1]
         preds = self(x)
         z = z.view(-1).to(dtype=preds.dtype)
@@ -299,10 +233,11 @@ class ResNetQR(BaseModule):
         return loss
 
     def on_validation_epoch_end(self) -> None:
+        """Log per-class QR validation diagnostics if enabled."""
         if self.validation_diagnostics is None:
             return
         metrics = self.validation_diagnostics.compute()
-        logged = {
+        logged: dict[str, torch.Tensor] = {
             "val_pinball_macro": metrics["macro_pinball"],
             "val_pinball_worst_class": metrics["worst_class_pinball"],
         }
@@ -321,123 +256,154 @@ class ResNetQR(BaseModule):
         self.log_dict(logged, on_step=False, on_epoch=True, sync_dist=False)
         self.validation_diagnostics.reset()
 
-    def predict_step(self, batch, batch_idx):
-        """Prediction step.
-
-        Args:
-            batch: The input batch.
-            batch_idx: Index of the batch.
-
-        Returns:
-            A dictionary mapping quantile strings to predicted values.
-        """
+    def predict_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> dict[str, torch.Tensor]:
+        """Return a mapping from quantile labels to predicted tensors."""
         x = batch[0]
         preds = self(x)
-
-        # Dynamic return based on your config
         return {str(q): preds[:, i] for i, q in enumerate(self.quantiles)}
 
 
 class ResNetCls(BaseModule):
     """ResNet for classification."""
 
+    base_model: nn.Module
+    class_weights: torch.Tensor
+
     def __init__(
         self,
-        model_type,
-        base_model_dict,
-        optimizer_dict,
-        scheduler_dict,
-        loss_dict=None,
-    ):
+        model_type: str,
+        base_model_dict: ConfigDict,
+        optimizer_dict: ConfigDict,
+        scheduler_dict: ConfigDict,
+        loss_dict: ConfigDict | None = None,
+    ) -> None:
         super().__init__(optimizer_dict=optimizer_dict, scheduler_dict=scheduler_dict)
         self.save_hyperparameters()
-        
-        if loss_dict and "class_weights" in loss_dict:
-            weights = torch.tensor(loss_dict["class_weights"], dtype=torch.float)
+        base_cfg = _to_plain_dict(base_model_dict)
+        loss_cfg = _to_plain_dict(loss_dict)
+
+        if "class_weights" in loss_cfg:
+            weights = torch.tensor(
+                cast(list[float], loss_cfg["class_weights"]), dtype=torch.float
+            )
             self.register_buffer("class_weights", weights)
             self.loss_fn = nn.CrossEntropyLoss(weight=weights)
         else:
             self.loss_fn = nn.CrossEntropyLoss()
-        
-        self.val_metrics = MultiClassClassificationMetrics(num_classes=base_model_dict.num_classes)
-        self.train_metrics = MultiClassClassificationMetrics(num_classes=base_model_dict.num_classes)
-        self.test_metrics = MultiClassClassificationMetrics(num_classes=base_model_dict.num_classes)
+
+        num_classes = int(base_cfg["num_classes"])
+        self.val_metrics = MultiClassClassificationMetrics(num_classes=num_classes)
+        self.train_metrics = MultiClassClassificationMetrics(num_classes=num_classes)
+        self.test_metrics = MultiClassClassificationMetrics(num_classes=num_classes)
+
+        in_channels = int(base_cfg["in_channels"])
+        time_steps = int(base_cfg["time_steps"])
+        dropout = float(base_cfg["p_drop"])
 
         match model_type:
             case "resnet18_copoc":
                 self.base_model = ResNet18COPOC(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
-                    num_classes=base_model_dict.num_classes,
-                    dropout=base_model_dict.p_drop,
+                    in_channels=in_channels,
+                    time_steps=time_steps,
+                    num_classes=num_classes,
+                    dropout=dropout,
                 )
             case "resnet18_binomial":
                 self.base_model = ResNet18BinomialCls(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
-                    num_classes=base_model_dict.num_classes,
-                    dropout=base_model_dict.p_drop,
+                    in_channels=in_channels,
+                    time_steps=time_steps,
+                    num_classes=num_classes,
+                    dropout=dropout,
                 )
             case "resnet18":
                 self.base_model = ResNet18Cls(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
-                    num_classes=base_model_dict.num_classes,
-                    dropout=base_model_dict.p_drop,
+                    in_channels=in_channels,
+                    time_steps=time_steps,
+                    num_classes=num_classes,
+                    dropout=dropout,
                 )
             case "resnet34":
                 self.base_model = ResNet34Cls(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
-                    num_classes=base_model_dict.num_classes,
-                    dropout=base_model_dict.p_drop,
+                    in_channels=in_channels,
+                    time_steps=time_steps,
+                    num_classes=num_classes,
+                    dropout=dropout,
                 )
             case "resnet50":
                 self.base_model = ResNet50Cls(
-                    in_channels=base_model_dict.in_channels,
-                    time_steps=base_model_dict.time_steps,
-                    num_classes=base_model_dict.num_classes,
-                    dropout=base_model_dict.p_drop,
+                    in_channels=in_channels,
+                    time_steps=time_steps,
+                    num_classes=num_classes,
+                    dropout=dropout,
                 )
+            case _:
+                raise ValueError(f"Unsupported model_type: {model_type}")
 
-    def forward(self, x):
-        return self.base_model(x)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Forward pass producing class logits."""
+        return cast(torch.Tensor, self.base_model(x))
 
-    def training_step(self, batch, batch_idx):
+    def training_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
+        """Compute training cross-entropy loss and update metrics."""
         x, y = batch[0], batch[1]
         logits = self(x)
         loss = self.loss_fn(logits, y)
         self.train_metrics.update(logits, y)
-        self.log("train_loss", loss, prog_bar=True, sync_dist=True, on_step=True, on_epoch=True)
+        self.log(
+            "train_loss", loss, prog_bar=True, sync_dist=True, on_step=True, on_epoch=True
+        )
         return loss
 
-    def on_train_epoch_end(self):
+    def on_train_epoch_end(self) -> None:
+        """Log and reset training classification metrics."""
         metrics = self.train_metrics.compute()
-        self.log_dict({f"train_{k}": v for k, v in metrics.items()}, prog_bar=True, sync_dist=True)
+        self.log_dict(
+            {f"train_{k}": v for k, v in metrics.items()}, prog_bar=True, sync_dist=True
+        )
         self.train_metrics.reset()
 
-    def validation_step(self, batch, batch_idx):
+    def validation_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
+        """Compute validation cross-entropy loss and update metrics."""
         x, y = batch[0], batch[1]
         logits = self(x)
         loss = self.loss_fn(logits, y)
         self.val_metrics.update(logits, y)
-        self.log("val_loss", loss, prog_bar=True, sync_dist=True, on_step=False, on_epoch=True)
+        self.log(
+            "val_loss", loss, prog_bar=True, sync_dist=True, on_step=False, on_epoch=True
+        )
         return loss
 
-    def on_validation_epoch_end(self):
+    def on_validation_epoch_end(self) -> None:
+        """Log and reset validation classification metrics."""
         metrics = self.val_metrics.compute()
-        self.log_dict({f"val_{k}": v for k, v in metrics.items()}, prog_bar=True, sync_dist=True)
+        self.log_dict(
+            {f"val_{k}": v for k, v in metrics.items()}, prog_bar=True, sync_dist=True
+        )
         self.val_metrics.reset()
 
-    def test_step(self, batch, batch_idx):
+    def test_step(
+        self, batch: tuple[torch.Tensor, ...], batch_idx: int
+    ) -> torch.Tensor:
+        """Compute test cross-entropy loss and update metrics."""
         x, y = batch[0], batch[1]
         logits = self(x)
         loss = self.loss_fn(logits, y)
         self.test_metrics.update(logits, y)
-        self.log("test_loss", loss, prog_bar=True, sync_dist=True, on_step=False, on_epoch=True)
+        self.log(
+            "test_loss", loss, prog_bar=True, sync_dist=True, on_step=False, on_epoch=True
+        )
         return loss
 
-    def on_test_epoch_end(self):
+    def on_test_epoch_end(self) -> None:
+        """Log and reset test classification metrics."""
         metrics = self.test_metrics.compute()
-        self.log_dict({f"test_{k}": v for k, v in metrics.items()}, prog_bar=True, sync_dist=True)
+        self.log_dict(
+            {f"test_{k}": v for k, v in metrics.items()}, prog_bar=True, sync_dist=True
+        )
         self.test_metrics.reset()
