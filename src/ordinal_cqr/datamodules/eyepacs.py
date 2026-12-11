@@ -1,12 +1,18 @@
+from __future__ import annotations
+
+from typing import Any, cast
+
 import lightning as L
-import pandas as pd
+import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import torch
 from loguru import logger as lgr_logger
-from sklearn.model_selection import train_test_split
+from sklearn import model_selection  # pyright: ignore[reportMissingTypeStubs]
 from torch.utils.data import DataLoader, WeightedRandomSampler
-from torchvision import transforms
+from torchvision import transforms  # pyright: ignore[reportMissingTypeStubs]
 
 from ordinal_cqr.datasets.eyepacs import EyePACSDataset
+
+EyePACSBatch = tuple[torch.Tensor, torch.Tensor, torch.Tensor]
 
 
 def build_eyepacs_sample_weights(
@@ -28,12 +34,21 @@ def build_eyepacs_sample_weights(
     if label_tensor.numel() == 0:
         raise ValueError("EyePACS training labels must not be empty.")
     class_counts = torch.bincount(label_tensor, minlength=5).to(dtype=torch.float64)
-    if torch.any(class_counts == 0):
+    if bool(torch.any(class_counts == 0)):
         raise ValueError("Every EyePACS class must be represented in the training split.")
     class_weights = class_counts.pow(exponents[sampling_strategy])
     return class_weights.gather(0, label_tensor)
 
+
 class EyePACSDataModule(L.LightningDataModule):
+    """LightningDataModule for the EyePACS diabetic retinopathy dataset."""
+
+    train_dataset: EyePACSDataset
+    val_dataset: EyePACSDataset
+    cal_dataset: EyePACSDataset
+    test_dataset: EyePACSDataset
+    train_sampler: WeightedRandomSampler | None
+
     def __init__(
         self,
         data_dir: str = "./data/eyepacs/train",
@@ -43,7 +58,7 @@ class EyePACSDataModule(L.LightningDataModule):
         label_type: str = "ordinal",
         random_seed: int = 42,
         sampling_strategy: str = "inverse_frequency",
-    ):
+    ) -> None:
         super().__init__()
         self.data_dir = data_dir
         self.csv_path = csv_path
@@ -53,49 +68,72 @@ class EyePACSDataModule(L.LightningDataModule):
         self.random_seed = random_seed
         self.sampling_strategy = sampling_strategy
 
-        # Setup image transforms
-        self.transform_train = transforms.Compose([
-            transforms.Resize((128, 128)),
-            transforms.RandomHorizontalFlip(),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ])
+        self.transform_train = transforms.Compose(  # pyright: ignore[reportUnknownMemberType]
+            [
+                transforms.Resize((128, 128)),  # pyright: ignore[reportUnknownMemberType]
+                transforms.RandomHorizontalFlip(),  # pyright: ignore[reportUnknownMemberType]
+                transforms.ToTensor(),  # pyright: ignore[reportUnknownMemberType]
+                transforms.Normalize(
+                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+                ),  # pyright: ignore[reportUnknownMemberType]
+            ]
+        )
 
-        self.transform_val = transforms.Compose([
-            transforms.Resize((128, 128)),
-            transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
-        ])
+        self.transform_val = transforms.Compose(  # pyright: ignore[reportUnknownMemberType]
+            [
+                transforms.Resize((128, 128)),  # pyright: ignore[reportUnknownMemberType]
+                transforms.ToTensor(),  # pyright: ignore[reportUnknownMemberType]
+                transforms.Normalize(
+                    mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+                ),  # pyright: ignore[reportUnknownMemberType]
+            ]
+        )
 
-    def setup(self, stage: str | None = None):
+    def setup(self, stage: str | None = None) -> None:
+        """Load labels CSV and create stratified train/val/cal/test splits."""
         lgr_logger.info("Setting up EyePACS dataset...")
+        df = cast(pd.DataFrame, cast(Any, pd).read_csv(self.csv_path))
 
-        df = pd.read_csv(self.csv_path)
-        
-        image_paths = []
-        labels = []
-        for _, row in df.iterrows():
-            img = str(row['image'])
-            if not img.lower().endswith(('.jpg', '.jpeg', '.png')):
-                img += '.jpeg'
+        image_paths: list[str] = []
+        labels: list[int] = []
+        for _, row in cast(Any, df).iterrows():
+            img = str(row["image"])
+            if not img.lower().endswith((".jpg", ".jpeg", ".png")):
+                img += ".jpeg"
             image_paths.append(img)
-            labels.append(int(row['level']))
+            labels.append(int(row["level"]))
 
         lgr_logger.info(f"Found {len(image_paths)} EyePACS samples.")
 
-        # Split: 60% Train, 10% Val, 20% Cal, 10% Test
-        # 1. Split Train vs (Val+Cal+Test) -> 60% / 40%
-        train_img, temp_img, train_y, temp_y = train_test_split(
-            image_paths, labels, test_size=0.4, stratify=labels, random_state=self.random_seed
+        train_img, temp_img, train_y, temp_y = cast(
+            tuple[list[str], list[str], list[int], list[int]],
+            cast(Any, model_selection).train_test_split(
+                image_paths,
+                labels,
+                test_size=0.4,
+                stratify=labels,
+                random_state=self.random_seed,
+            ),
         )
-
-        # 2. Split Temp into Val (25%), Cal (50%), Test (25%) relative to the 40% chunk
-        val_img, rem_img, val_y, rem_y = train_test_split(
-            temp_img, temp_y, test_size=0.75, stratify=temp_y, random_state=self.random_seed
+        val_img, rem_img, val_y, rem_y = cast(
+            tuple[list[str], list[str], list[int], list[int]],
+            cast(Any, model_selection).train_test_split(
+                temp_img,
+                temp_y,
+                test_size=0.75,
+                stratify=temp_y,
+                random_state=self.random_seed,
+            ),
         )
-
-        cal_img, test_img, cal_y, test_y = train_test_split(
-            rem_img, rem_y, test_size=0.3333, stratify=rem_y, random_state=self.random_seed
+        cal_img, test_img, cal_y, test_y = cast(
+            tuple[list[str], list[str], list[int], list[int]],
+            cast(Any, model_selection).train_test_split(
+                rem_img,
+                rem_y,
+                test_size=0.3333,
+                stratify=rem_y,
+                random_state=self.random_seed,
+            ),
         )
 
         self.train_dataset = EyePACSDataset(
@@ -111,20 +149,18 @@ class EyePACSDataModule(L.LightningDataModule):
             self.data_dir, test_img, test_y, self.label_type, self.transform_val
         )
 
-        sample_weights = build_eyepacs_sample_weights(
-            train_y, self.sampling_strategy
-        )
+        sample_weights = build_eyepacs_sample_weights(train_y, self.sampling_strategy)
         self.train_sampler = (
             None
             if sample_weights is None
             else WeightedRandomSampler(
-                weights=sample_weights,
+                weights=[float(w) for w in sample_weights],
                 num_samples=len(sample_weights),
                 replacement=True,
             )
         )
 
-    def train_dataloader(self):
+    def train_dataloader(self) -> DataLoader[EyePACSBatch]:
         return DataLoader(
             self.train_dataset,
             batch_size=self.batch_size,
@@ -133,35 +169,35 @@ class EyePACSDataModule(L.LightningDataModule):
             num_workers=self.num_workers,
             pin_memory=True,
             drop_last=True,
-            persistent_workers=(self.num_workers > 0)
+            persistent_workers=self.num_workers > 0,
         )
 
-    def val_dataloader(self):
+    def val_dataloader(self) -> DataLoader[EyePACSBatch]:
         return DataLoader(
             self.val_dataset,
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
             pin_memory=True,
-            persistent_workers=(self.num_workers > 0)
+            persistent_workers=self.num_workers > 0,
         )
 
-    def cal_dataloader(self):
+    def cal_dataloader(self) -> DataLoader[EyePACSBatch]:
         return DataLoader(
             self.cal_dataset,
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
             pin_memory=True,
-            persistent_workers=(self.num_workers > 0)
+            persistent_workers=self.num_workers > 0,
         )
 
-    def test_dataloader(self):
+    def test_dataloader(self) -> DataLoader[EyePACSBatch]:
         return DataLoader(
             self.test_dataset,
             batch_size=self.batch_size,
             shuffle=False,
             num_workers=self.num_workers,
             pin_memory=True,
-            persistent_workers=(self.num_workers > 0)
+            persistent_workers=self.num_workers > 0,
         )

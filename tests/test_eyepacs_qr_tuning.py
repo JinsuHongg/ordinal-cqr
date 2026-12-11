@@ -1,9 +1,10 @@
+from typing import Any
 from unittest.mock import patch
 
 import pytest
 import torch
 from omegaconf import OmegaConf
-from torchvision import models
+from torchvision import models  # pyright: ignore[reportMissingTypeStubs]
 
 from ordinal_cqr.datamodules.eyepacs import build_eyepacs_sample_weights
 from ordinal_cqr.metrics.regression_metrics import PerClassQRValidationMetrics
@@ -59,10 +60,10 @@ def test_per_class_qr_metrics_use_ordinal_label_groups() -> None:
 
 
 def test_pretrained_resnet18_keeps_the_imagenet_input_layer() -> None:
-    constructor = models.resnet18
-    captured = {}
+    constructor: Any = models.resnet18
+    captured: dict[str, Any] = {}
 
-    def build_without_download(*, weights):
+    def build_without_download(*, weights: Any) -> Any:
         captured["weights"] = weights
         model = constructor(weights=None)
         captured["conv1"] = model.conv1
@@ -75,7 +76,7 @@ def test_pretrained_resnet18_keeps_the_imagenet_input_layer() -> None:
             in_channels=3, time_steps=1, num_classes=3, weights="DEFAULT"
         )
 
-    assert captured["weights"] is models.ResNet18_Weights.DEFAULT
+    assert captured["weights"] is models.ResNet18_Weights.DEFAULT  # pyright: ignore[reportUnknownMemberType]
     assert model.resnet[0] is captured["conv1"]
 
 
@@ -85,7 +86,7 @@ def test_pretrained_resnet18_rejects_incompatible_channels() -> None:
 
 
 def test_eyepacs_sweep_config_declares_tuning_controls() -> None:
-    cfg = OmegaConf.load("configs/qr/QR_resnet18_train_eyepacs_sweep.yaml")
+    cfg: Any = OmegaConf.load("configs/qr/QR_resnet18_train_eyepacs_sweep.yaml")
 
     assert cfg.data.sampling_strategy == "natural"
     assert cfg.model.resnet18.weights == "DEFAULT"

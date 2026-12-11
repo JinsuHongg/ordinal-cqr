@@ -1,368 +1,223 @@
+from __future__ import annotations
+
 import os
+from collections.abc import Mapping
+from typing import Any, cast
 
 import lightning as L
+import torch
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
 
-from ..datasets import (
-    FlareHelioviewerRegDataset,
-    FlareSuryaBenchDataset,
-)
+from ..datasets import FlareHelioviewerRegDataset, FlareSuryaBenchDataset
+
+FlareBatch = tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]
+
+
+def _extract_data_cfg(cfg: DictConfig | Mapping[str, Any]) -> dict[str, Any]:
+    """Extract the ``data`` subsection as a plain dict."""
+    if isinstance(cfg, DictConfig):
+        resolved = OmegaConf.to_container(cfg, resolve=True)
+        root = cast(dict[str, Any], resolved) if isinstance(resolved, dict) else {}
+    else:
+        root = dict(cfg)
+    return cast(dict[str, Any], root["data"])
 
 
 class FlareHelioviewerRegDataModule(L.LightningDataModule):
-    """PyTorch Lightning DataModule for FlareHelioviewerRegDataset.
+    """PyTorch Lightning DataModule for FlareHelioviewerRegDataset."""
 
-    This class manages the loading and preparation of training, validation,
-    test, and calibration datasets for solar flare regression.
+    train_ds: FlareHelioviewerRegDataset
+    val_ds: FlareHelioviewerRegDataset
+    test_ds: FlareHelioviewerRegDataset
+    pred_ds: FlareHelioviewerRegDataset
+    cal_ds: FlareHelioviewerRegDataset
 
-    Args:
-        cfg: Configuration object containing data and training parameters.
-
-    Attributes:
-        cfg: Configuration object.
-        batch_size: Size of each data batch.
-        train_ds: Training dataset.
-        val_ds: Validation dataset.
-        test_ds: Test dataset.
-        pred_ds: Prediction dataset.
-        cal_ds: Calibration dataset.
-    """
-
-    def __init__(self, cfg: str):
+    def __init__(self, cfg: DictConfig | Mapping[str, Any]) -> None:
         super().__init__()
         self.cfg = cfg
-        self.batch_size = self.cfg.data.batch_size
+        self._data_cfg = _extract_data_cfg(cfg)
+        self.batch_size = int(self._data_cfg["batch_size"])
 
-    def get_dataset(self, phase, flare_index_path):
-        """Creates a FlareHelioviewerRegDataset instance.
-
-        Args:
-            phase: Dataset phase ('train', 'validation', 'test', or 'calibration').
-            flare_index_path: Path to the flare index CSV file.
-
-        Returns:
-            A FlareHelioviewerRegDataset instance.
-        """
+    def get_dataset(self, phase: str, flare_index_path: str) -> FlareHelioviewerRegDataset:
+        """Create a FlareHelioviewerRegDataset instance."""
+        d = self._data_cfg
         return FlareHelioviewerRegDataset(
-            input_index_path=self.cfg.data.input_index_path,
-            input_time_delta=self.cfg.data.input_time_delta,
-            input_stat_path=self.cfg.data.input_stat_path,
+            input_index_path=str(d["input_index_path"]),
+            input_time_delta=[int(dt) for dt in cast(list[Any], d["input_time_delta"])],
+            input_stat_path=str(d["input_stat_path"]),
             flare_index_path=flare_index_path,
-            limb_mask_path=self.cfg.data.limb_mask_path,
-            scaler_mul=self.cfg.data.scaler_mul,
-            scaler_shift=self.cfg.data.scaler_shift,
-            scaler_div=self.cfg.data.scaler_div,
-            label_type=self.cfg.data.label_type,
-            target_norm_type=self.cfg.data.target_norm_type,
+            limb_mask_path=str(d["limb_mask_path"]),
+            scaler_mul=float(d["scaler_mul"]),
+            scaler_shift=float(d["scaler_shift"]),
+            scaler_div=float(d["scaler_div"]),
+            label_type=str(d["label_type"]),
+            target_norm_type=str(d["target_norm_type"]),
             phase=phase,
-            ordinal_label_type=self.cfg.data.get(
-                "ordinal_label_type", "max_goes_class"
-            ),
+            ordinal_label_type=str(d.get("ordinal_label_type", "max_goes_class")),
         )
 
-    def setup(self, stage: str):
-        """Sets up the datasets for different stages.
+    def setup(self, stage: str | None = None) -> None:
+        """Set up datasets for the requested Lightning stage."""
+        flare_index = cast(dict[str, Any], self._data_cfg["flare_index"])
+        base_path = str(flare_index["path"])
 
-        Args:
-            stage: The stage for which to set up the data ('fit', 'validate',
-                'test', 'predict', or 'calibrate').
-        """
-        # Assign train/val datasets for use in dataloaders
         if stage in (None, "fit"):
             self.train_ds = self.get_dataset(
-                "train",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.train
-                ),
+                "train", os.path.join(base_path, str(flare_index["train"]))
             )
-
-        # Assign validation dataset for use in dataloader(s)
         if stage in ("fit", "validate", None):
             self.val_ds = self.get_dataset(
-                "validation",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.val
-                ),
+                "validation", os.path.join(base_path, str(flare_index["val"]))
             )
-
-        # Assign test dataset for use in dataloader(s)
         if stage in (None, "test", "predict"):
             self.test_ds = self.get_dataset(
-                "test",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.test
-                ),
+                "test", os.path.join(base_path, str(flare_index["test"]))
             )
-
         if stage in (None, "predict"):
             self.pred_ds = self.get_dataset(
-                "test",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.test
-                ),
+                "test", os.path.join(base_path, str(flare_index["test"]))
             )
-
         if stage in (None, "calibrate"):
             self.cal_ds = self.get_dataset(
-                "calibration",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.cal
-                ),
+                "calibration", os.path.join(base_path, str(flare_index["cal"]))
             )
 
-    def train_dataloader(self):
-        """Returns the training dataloader.
-
-        Returns:
-            A DataLoader instance for training.
-        """
+    def _build_loader(
+        self, dataset: FlareHelioviewerRegDataset, *, shuffle: bool
+    ) -> DataLoader[FlareBatch]:
         return DataLoader(
-            self.train_ds,
-            num_workers=self.cfg.data.num_workers,
+            dataset,
+            num_workers=int(self._data_cfg["num_workers"]),
             batch_size=self.batch_size,
-            shuffle=True,
-            pin_memory=self.cfg.data.pin_memory,
+            shuffle=shuffle,
+            pin_memory=bool(self._data_cfg["pin_memory"]),
         )
 
-    def val_dataloader(self):
-        """Returns the validation dataloader.
+    def train_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.train_ds, shuffle=True)
 
-        Returns:
-            A DataLoader instance for validation.
-        """
-        return DataLoader(
-            self.val_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
+    def val_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.val_ds, shuffle=False)
 
-    def test_dataloader(self):
-        """Returns the test dataloader.
+    def test_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.test_ds, shuffle=False)
 
-        Returns:
-            A DataLoader instance for testing.
-        """
-        return DataLoader(
-            self.test_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
+    def predict_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.pred_ds, shuffle=False)
 
-    def predict_dataloader(self):
-        """Returns the prediction dataloader.
-
-        Returns:
-            A DataLoader instance for prediction.
-        """
-        return DataLoader(
-            self.pred_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
-
-    def cal_dataloader(self):
-        """Returns the calibration dataloader.
-
-        Returns:
-            A DataLoader instance for calibration.
-        """
-        return DataLoader(
-            self.cal_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
+    def cal_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.cal_ds, shuffle=False)
 
 
 class FlareSuryaBenchDataModule(L.LightningDataModule):
-    """PyTorch Lightning DataModule for FlareSuryaBenchDataset.
+    """PyTorch Lightning DataModule for FlareSuryaBenchDataset."""
 
-    This class manages the loading and preparation of training, validation,
-    test, and calibration datasets for solar flare regression and classification.
+    train_ds: FlareSuryaBenchDataset
+    val_ds: FlareSuryaBenchDataset
+    test_ds: FlareSuryaBenchDataset
+    pred_ds: FlareSuryaBenchDataset
+    cal_ds: FlareSuryaBenchDataset
 
-    Args:
-        cfg: Configuration object containing data and training parameters.
-
-    Attributes:
-        cfg: Configuration object.
-        batch_size: Size of each data batch.
-        train_ds: Training dataset.
-        val_ds: Validation dataset.
-        test_ds: Test dataset.
-        pred_ds: Prediction dataset.
-        cal_ds: Calibration dataset.
-    """
-
-    def __init__(self, cfg: str):
+    def __init__(self, cfg: DictConfig | Mapping[str, Any]) -> None:
         super().__init__()
         self.cfg = cfg
-        self.batch_size = self.cfg.data.batch_size
+        self._data_cfg = _extract_data_cfg(cfg)
+        self.batch_size = int(self._data_cfg["batch_size"])
 
     def get_dataset(self, phase: str, flare_index_path: str) -> FlareSuryaBenchDataset:
-        """Creates a FlareSuryaBenchDataset instance.
-
-        Args:
-            phase: Dataset phase ('train', 'validation', 'test', or 'calibration').
-            flare_index_path: Path to the flare index CSV file.
-
-        Returns:
-            A FlareSuryaBenchDataset instance.
-        """
+        """Create a FlareSuryaBenchDataset instance."""
+        d = self._data_cfg
+        raw_channels = d.get("channels")
+        raw_expected_size = d.get("expected_image_size")
+        raw_fq_threshold = d.get("fq_max_intensity_exclusion_threshold")
         return FlareSuryaBenchDataset(
-            input_zarr_path=self.cfg.data.input_zarr_path,
-            input_time_delta=self.cfg.data.input_time_delta,
-            input_stat_path=self.cfg.data.input_stat_path,
+            input_zarr_path=str(d["input_zarr_path"]),
+            input_time_delta=[int(dt) for dt in cast(list[Any], d["input_time_delta"])],
+            input_stat_path=str(d["input_stat_path"]),
             flare_index_path=flare_index_path,
-            limb_mask_path=self.cfg.data.limb_mask_path,
-            label_type=self.cfg.data.label_type,
-            target_norm_type=self.cfg.data.target_norm_type,
+            limb_mask_path=str(d["limb_mask_path"]),
+            label_type=str(d["label_type"]),
+            target_norm_type=str(d["target_norm_type"]),
             phase=phase,
-            channel=self.cfg.data.get("channel", "hmi_m"),
-            channels=self.cfg.data.get("channels"),
-            expected_channels=self.cfg.data.get("expected_channels"),
-            expected_image_size=self.cfg.data.get("expected_image_size"),
-            require_per_channel_stats=self.cfg.data.get(
-                "require_per_channel_stats", False
+            channel=str(d.get("channel", "hmi_m")),
+            channels=[str(c) for c in cast(list[Any], raw_channels)] if raw_channels is not None else None,
+            expected_channels=(
+                int(d["expected_channels"]) if d.get("expected_channels") is not None else None
             ),
-            apply_limb_mask=self.cfg.data.get("apply_limb_mask", False),
-            limb_mask_channels=self.cfg.data.get("limb_mask_channels", []),
-            limb_mask_channel_prefixes=self.cfg.data.get(
-                "limb_mask_channel_prefixes", []
+            expected_image_size=(
+                [int(x) for x in cast(list[Any], raw_expected_size)]
+                if raw_expected_size is not None
+                else None
             ),
-            ordinal_label_type=self.cfg.data.get(
-                "ordinal_label_type", "max_goes_class"
+            require_per_channel_stats=bool(d.get("require_per_channel_stats", False)),
+            apply_limb_mask=bool(d.get("apply_limb_mask", False)),
+            limb_mask_channels=[
+                str(c) for c in cast(list[Any], d.get("limb_mask_channels") or [])
+            ],
+            limb_mask_channel_prefixes=[
+                str(p) for p in cast(list[Any], d.get("limb_mask_channel_prefixes") or [])
+            ],
+            ordinal_label_type=str(d.get("ordinal_label_type", "max_goes_class")),
+            filter_numeric_target_column=str(
+                d.get("filter_numeric_target_column", "max_intensity")
             ),
-            filter_numeric_target_column=self.cfg.data.get(
-                "filter_numeric_target_column", "max_intensity"
-            ),
-            fq_max_intensity=self.cfg.data.get(
-                "fq_max_intensity_exclusion_threshold"
+            fq_max_intensity=(
+                float(raw_fq_threshold) if raw_fq_threshold is not None else None
             ),
             excluded_goes_classes=tuple(
-                self.cfg.data.get("excluded_goes_classes", [])
+                str(c) for c in cast(list[Any], d.get("excluded_goes_classes") or [])
             ),
         )
 
-    def setup(self, stage: str) -> None:
-        """Sets up the datasets for different stages.
+    def setup(self, stage: str | None = None) -> None:
+        """Set up datasets for the requested Lightning stage."""
+        flare_index = cast(dict[str, Any], self._data_cfg["flare_index"])
+        base_path = str(flare_index["path"])
 
-        Args:
-            stage: The stage for which to set up the data ('fit', 'validate',
-                'test', 'predict', or 'calibrate').
-        """
         if stage in (None, "fit"):
             self.train_ds = self.get_dataset(
-                "train",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.train
-                ),
+                "train", os.path.join(base_path, str(flare_index["train"]))
             )
-
         if stage in ("fit", "validate", None):
             self.val_ds = self.get_dataset(
-                "validation",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.val
-                ),
+                "validation", os.path.join(base_path, str(flare_index["val"]))
             )
-
         if stage in (None, "test", "predict"):
             self.test_ds = self.get_dataset(
-                "test",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.test
-                ),
+                "test", os.path.join(base_path, str(flare_index["test"]))
             )
-
         if stage in (None, "predict"):
             self.pred_ds = self.get_dataset(
-                "test",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.test
-                ),
+                "test", os.path.join(base_path, str(flare_index["test"]))
             )
-
         if stage in (None, "calibrate"):
             self.cal_ds = self.get_dataset(
-                "calibration",
-                os.path.join(
-                    self.cfg.data.flare_index.path, self.cfg.data.flare_index.cal
-                ),
+                "calibration", os.path.join(base_path, str(flare_index["cal"]))
             )
 
-    def train_dataloader(self) -> DataLoader:
-        """Returns the training dataloader.
-
-        Returns:
-            A DataLoader instance for training.
-        """
+    def _build_loader(
+        self, dataset: FlareSuryaBenchDataset, *, shuffle: bool
+    ) -> DataLoader[FlareBatch]:
         return DataLoader(
-            self.train_ds,
-            num_workers=self.cfg.data.num_workers,
+            dataset,
+            num_workers=int(self._data_cfg["num_workers"]),
             batch_size=self.batch_size,
-            shuffle=True,
-            pin_memory=self.cfg.data.pin_memory,
+            shuffle=shuffle,
+            pin_memory=bool(self._data_cfg["pin_memory"]),
         )
 
-    def val_dataloader(self) -> DataLoader:
-        """Returns the validation dataloader.
+    def train_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.train_ds, shuffle=True)
 
-        Returns:
-            A DataLoader instance for validation.
-        """
-        return DataLoader(
-            self.val_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
+    def val_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.val_ds, shuffle=False)
 
-    def test_dataloader(self) -> DataLoader:
-        """Returns the test dataloader.
+    def test_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.test_ds, shuffle=False)
 
-        Returns:
-            A DataLoader instance for testing.
-        """
-        return DataLoader(
-            self.test_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
+    def predict_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.pred_ds, shuffle=False)
 
-    def predict_dataloader(self) -> DataLoader:
-        """Returns the prediction dataloader.
-
-        Returns:
-            A DataLoader instance for prediction.
-        """
-        return DataLoader(
-            self.pred_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
-
-    def cal_dataloader(self) -> DataLoader:
-        """Returns the calibration dataloader.
-
-        Returns:
-            A DataLoader instance for calibration.
-        """
-        return DataLoader(
-            self.cal_ds,
-            num_workers=self.cfg.data.num_workers,
-            batch_size=self.batch_size,
-            shuffle=False,
-            pin_memory=self.cfg.data.pin_memory,
-        )
+    def cal_dataloader(self) -> DataLoader[FlareBatch]:
+        return self._build_loader(self.cal_ds, shuffle=False)

@@ -33,7 +33,11 @@ def test_wandb_can_be_disabled_and_callbacks_work_without_wandb() -> None:
     cfg = OmegaConf.create(
         {
             "experiment": {"ckpt_file_name": "test_ckpt"},
-            "model": {"module_type": "qr", "qr": {"quantiles": [0.05, 0.5, 0.95]}, "save_ckpt_path": "./assets/checkpoints/qr"},
+            "model": {
+                "module_type": "qr",
+                "qr": {"quantiles": [0.05, 0.5, 0.95]},
+                "save_ckpt_path": "./assets/checkpoints/qr",
+            },
             "scheduler": {"monitor": "val_loss"},
             "trainer": {"early_stopping": {"enabled": False}},
         }
