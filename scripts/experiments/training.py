@@ -1,26 +1,31 @@
-# import argparse
-import os
-import hashlib
 import copy
+import hashlib
 import json
+import os
 import platform
 import socket
 import subprocess
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
+
 import hydra
+import lightning as L
+import torch
+from lightning.pytorch import Trainer
 from loguru import logger as lgr_logger
 from omegaconf import OmegaConf
-import omegaconf
 
-import torch
-import warnings
+from ordinal_cqr.datamodules import build_datamodule
+from ordinal_cqr.models import ResNetCls, ResNetMCD, ResNetQR
+from ordinal_cqr.utils import build_callbacks, build_wandb
 
 # PyTorch 2.6 changed torch.load to weights_only=True by default.
 # This breaks PyTorch Lightning checkpoint loading for Hydra config dicts.
 # We globally patch torch.load to bypass this local security restriction.
 _original_load = torch.load
+
+
 def _patched_load(*args, **kwargs):
     if "weights_only" in kwargs:
         kwargs["weights_only"] = False
@@ -28,20 +33,15 @@ def _patched_load(*args, **kwargs):
         # Some calls might not pass it as a kwarg but rely on default
         kwargs["weights_only"] = False
     return _original_load(*args, **kwargs)
+
+
 torch.load = _patched_load
-
-import lightning as L
-from lightning.pytorch import Trainer
-
-from ordinal_cqr.datamodules import build_datamodule
-from ordinal_cqr.models import ResNetMCD, ResNetQR, ResNetCls
-from ordinal_cqr.utils import build_wandb, build_callbacks
 
 torch.set_float32_matmul_precision("medium")
 
 
 def _utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+    return datetime.now(UTC).isoformat()
 
 
 def _atomic_json(path: Path, payload: dict) -> None:
@@ -267,7 +267,7 @@ def _fit(cfg) -> Trainer:
         deterministic=cfg.trainer.get("deterministic", False),
     )
 
-    lgr_logger.info(f"Start training...")
+    lgr_logger.info("Start training...")
     ckpt = (
         os.path.join(cfg.model.save_ckpt_path, cfg.model.ckpt)
         if cfg.model.ckpt

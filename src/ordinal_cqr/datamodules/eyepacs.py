@@ -1,13 +1,12 @@
-import os
-import pandas as pd
 import lightning as L
+import pandas as pd
 import torch
-from torch.utils.data import DataLoader, WeightedRandomSampler
+from loguru import logger as lgr_logger
 from sklearn.model_selection import train_test_split
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from torchvision import transforms
 
 from ordinal_cqr.datasets.eyepacs import EyePACSDataset
-from loguru import logger as lgr_logger
 
 
 def build_eyepacs_sample_weights(
@@ -68,7 +67,7 @@ class EyePACSDataModule(L.LightningDataModule):
             transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
         ])
 
-    def setup(self, stage: str = None):
+    def setup(self, stage: str | None = None):
         lgr_logger.info("Setting up EyePACS dataset...")
 
         df = pd.read_csv(self.csv_path)

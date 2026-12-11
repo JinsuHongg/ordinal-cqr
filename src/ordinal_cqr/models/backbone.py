@@ -1,7 +1,8 @@
+import math
+
 import torch
 from torch import nn
-import torchvision.models as models
-import math
+from torchvision import models
 
 
 class ResNet18Regressor(nn.Module):
@@ -30,7 +31,7 @@ class ResNet18Regressor(nn.Module):
         dropout=0.1,
         weights: str | None = None,
     ):
-        super(ResNet18Regressor, self).__init__()
+        super().__init__()
         merged_channels = in_channels * time_steps
         resolved_weights = None
         if weights is not None:
@@ -108,7 +109,7 @@ class ResNet34Regressor(nn.Module):
     """
 
     def __init__(self, in_channels=3, time_steps=1, num_classes=1, dropout=0.1):
-        super(ResNet34Regressor, self).__init__()
+        super().__init__()
         # Load pretrained ResNet34
         self.resnet = models.resnet34(weights=None)
 
@@ -173,7 +174,7 @@ class ResNet50Regressor(nn.Module):
     """
 
     def __init__(self, in_channels=3, time_steps=1, num_classes=1, dropout=0.1):
-        super(ResNet50Regressor, self).__init__()
+        super().__init__()
         # Load pretrained ResNet50
         self.resnet = models.resnet50(weights=None)
 
@@ -239,7 +240,7 @@ class AlexNetRegressor(nn.Module):
     """
 
     def __init__(self, in_channels=3, time_steps=1, num_classes=1, dropout=0.1):
-        super(AlexNetRegressor, self).__init__()
+        super().__init__()
         # Load pretrained AlexNet
         self.alexnet = models.alexnet(weights=None)
 
@@ -309,7 +310,7 @@ class MobileNetRegressor(nn.Module):
     """
 
     def __init__(self, in_channels=3, time_steps=1, num_classes=1, dropout=0.1):
-        super(MobileNetRegressor, self).__init__()
+        super().__init__()
         # Load pretrained MobileNet
         self.mobilenet = models.mobilenet_v2(weights=None)
 
@@ -343,7 +344,7 @@ class ResNet18Cls(nn.Module):
     """
 
     def __init__(self, in_channels=3, time_steps=1, num_classes=5, dropout=0.1):
-        super(ResNet18Cls, self).__init__()
+        super().__init__()
         self.resnet = models.resnet18(weights=None)
         merged_channels = in_channels * time_steps
         self.resnet.conv1 = nn.Conv2d(
@@ -379,7 +380,7 @@ class ResNet34Cls(nn.Module):
     """
 
     def __init__(self, in_channels=3, time_steps=1, num_classes=5, dropout=0.1):
-        super(ResNet34Cls, self).__init__()
+        super().__init__()
         self.resnet = models.resnet34(weights=None)
         merged_channels = in_channels * time_steps
         self.resnet.conv1 = nn.Conv2d(
@@ -415,7 +416,7 @@ class ResNet50Cls(nn.Module):
     """
 
     def __init__(self, in_channels=3, time_steps=1, num_classes=5, dropout=0.1):
-        super(ResNet50Cls, self).__init__()
+        super().__init__()
         self.resnet = models.resnet50(weights=None)
         merged_channels = in_channels * time_steps
         self.resnet.conv1 = nn.Conv2d(
@@ -436,7 +437,7 @@ class ResNet50Cls(nn.Module):
 
 class ResNet18BinomialCls(nn.Module):
     def __init__(self, in_channels=3, time_steps=1, num_classes=5, dropout=0.1):
-        super(ResNet18BinomialCls, self).__init__()
+        super().__init__()
         self.resnet = models.resnet18(weights=None)
         merged_channels = in_channels * time_steps
         self.resnet.conv1 = nn.Conv2d(

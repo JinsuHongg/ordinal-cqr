@@ -1,8 +1,8 @@
-import os
 from pathlib import Path
+
+import torch
 from PIL import Image
 from torch.utils.data import Dataset
-import torch
 
 
 class UTKFaceDataset(Dataset):

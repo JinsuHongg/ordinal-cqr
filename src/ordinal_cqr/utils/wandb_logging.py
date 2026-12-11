@@ -1,6 +1,7 @@
 import datetime
-from omegaconf import OmegaConf
+
 from lightning.pytorch.loggers import WandbLogger
+from omegaconf import OmegaConf
 
 
 def build_wandb(cfg):

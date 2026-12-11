@@ -3,8 +3,8 @@ from torch import nn
 
 from ordinal_cqr.explainability.poshoc_uc import (
     APSWrapper,
-    COPOCWrapper,
     ClsCPWrapper,
+    COPOCWrapper,
     _aps_scores,
     _exact_augmented_quantile,
     aps_prediction_sets,

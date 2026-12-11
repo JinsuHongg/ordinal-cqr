@@ -1,37 +1,41 @@
-import os
 import csv
 import hashlib
 import json
 import math
-from datetime import datetime, timezone
-from pathlib import Path
+import os
 import subprocess
+from datetime import UTC, datetime
+from pathlib import Path
 
 import hydra
-from hydra.utils import to_absolute_path
-from loguru import logger as lgr_logger
+import lightning as L
 import torch
+from hydra.utils import to_absolute_path
+from lightning.pytorch.loggers import CSVLogger, WandbLogger
+from lightning.pytorch.utilities.rank_zero import rank_zero_only
+from loguru import logger as lgr_logger
 from omegaconf import OmegaConf
+
+from ordinal_cqr.datamodules import build_datamodule
+from ordinal_cqr.datasets.flare_cls_datasets import build_ocqr_flare_manifest_audit
+from ordinal_cqr.explainability import (
+    CPWrapper,
+    CQRWrapper,
+    LaplaceWrapper,
+    OrdinalCQRWrapper,
+)
+from ordinal_cqr.models import ResNetMCD, ResNetQR
+
 # PyTorch 2.6 security monkey-patch for Hydra dict configs
 _original_load = torch.load
+
+
 def safe_load(*args, **kwargs):
     kwargs["weights_only"] = False
     return _original_load(*args, **kwargs)
-torch.load = safe_load
-import lightning as L
-from lightning.pytorch.loggers import WandbLogger, CSVLogger
-from lightning.pytorch.utilities.rank_zero import rank_zero_only
 
-from ordinal_cqr.datamodules import build_datamodule
-from ordinal_cqr.explainability import (
-    LaplaceWrapper,
-    SafeLaplaceModel,
-    OrdinalCQRWrapper,
-    CPWrapper,
-    CQRWrapper,
-)
-from ordinal_cqr.models import ResNetMCD, ResNetQR
-from ordinal_cqr.datasets.flare_cls_datasets import build_ocqr_flare_manifest_audit
+
+torch.load = safe_load
 
 
 def _sha256_file(path: Path) -> str:
@@ -128,7 +132,7 @@ def build_solar_manifest_audit(cfg) -> dict[str, object]:
     }
     return {
         "schema_version": "ocqr-solar-manifest-audit-v1",
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "policy": policy,
         "splits": {
             split_name: build_ocqr_flare_manifest_audit(
@@ -229,7 +233,7 @@ def build_ordinal_cqr_evaluation_payload(
         "schema_version": "ocqr-evaluation-metrics-v1",
         "method": "ocqr",
         "method_version": "0.3.0",
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "alpha": wrapper.alpha,
         "num_classes": wrapper.num_classes,
         "class_mapping": wrapper.class_mapping,
@@ -277,7 +281,7 @@ def build_ordinal_cqr_calibration_payload(
         "schema_version": "ocqr-calibration-metadata-v1",
         "method": "ocqr",
         "method_version": "0.3.0",
-        "created_at_utc": datetime.now(timezone.utc).isoformat(),
+        "created_at_utc": datetime.now(UTC).isoformat(),
         "alpha": wrapper.alpha,
         "calibration_mode": "true_label_mondrian" if wrapper.class_wise else "pooled",
         "rank_rule": "ceil_n_plus_1",
@@ -363,10 +367,7 @@ def save_batch_to_csv(file_path, batch_dict, header_written=False):
     batch_size = 1
     for k in keys:
         val = batch_dict[k]
-        if hasattr(val, "ndim") and val.ndim > 0:
-            batch_size = len(val)
-            break
-        elif isinstance(val, list):
+        if hasattr(val, "ndim") and val.ndim > 0 or isinstance(val, list):
             batch_size = len(val)
             break
 
@@ -376,9 +377,7 @@ def save_batch_to_csv(file_path, batch_dict, header_written=False):
         for k in keys:
             val = batch_dict[k]
 
-            if hasattr(val, "ndim") and val.ndim == 0:
-                item = val
-            elif not hasattr(val, "__getitem__") or isinstance(val, (int, float)):
+            if hasattr(val, "ndim") and val.ndim == 0 or not hasattr(val, "__getitem__") or isinstance(val, (int, float)):
                 item = val
             else:
                 if len(val) > idx:

@@ -1,7 +1,7 @@
 from lightning.pytorch.callbacks import (
     EarlyStopping,
-    ModelCheckpoint,
     LearningRateMonitor,
+    ModelCheckpoint,
 )
 
 

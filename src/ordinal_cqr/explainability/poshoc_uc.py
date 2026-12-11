@@ -1,22 +1,23 @@
-import torch.utils.data
-from dataclasses import dataclass
 import math
-from typing_extensions import override
+from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 import lightning as L
 import numpy as np
 import torch
-import torch.nn as nn
-try:
-    from laplace import Laplace
-except ModuleNotFoundError:  # Optional dependency for Laplace-only wrappers.
-    Laplace = None
+import torch.utils.data
 from loguru import logger as lgr_logger
+from torch import nn
 from torch.utils.data import DataLoader
 
 from ..metrics.classification_metrics import ClassificationUQMetrics, OrdinalCQRMetrics
 from ..models.backbone import is_unimodal_probabilities
+
+try:
+    from laplace import Laplace
+except ModuleNotFoundError:  # Optional dependency for Laplace-only wrappers.
+    Laplace = None
 
 
 @dataclass(frozen=True)
@@ -239,7 +240,7 @@ class OrdinalCQRWrapper(L.LightningModule):
             )
         if not all(np.isfinite(threshold) for threshold in thresholds):
             raise ValueError("OrdinalCQR thresholds must be finite.")
-        if any(left >= right for left, right in zip(thresholds, thresholds[1:])):
+        if any(left >= right for left, right in pairwise(thresholds)):
             raise ValueError("OrdinalCQR thresholds must be strictly increasing.")
         if sorted(class_mapping.values()) != list(range(num_classes)):
             raise ValueError("class_mapping values must be exactly 0..num_classes-1.")
@@ -1017,7 +1018,7 @@ class ClsCPWrapper(L.LightningModule):
     def test_step(
         self, batch: tuple[torch.Tensor, ...], batch_idx: int
     ) -> dict[str, torch.Tensor]:
-        x, y = batch[0], batch[1]
+        y = batch[1]
         out = self.predict_step(batch, batch_idx)
         self.test_uq_metrics.update(out["prediction_set"], y)
         return out
@@ -1173,7 +1174,7 @@ class APSWrapper(L.LightningModule):
     def test_step(
         self, batch: tuple[torch.Tensor, ...], batch_idx: int
     ) -> dict[str, torch.Tensor]:
-        x, y = batch[0], _classification_labels(batch)
+        y = _classification_labels(batch)
         out = self.predict_step(batch, batch_idx)
         self.test_uq_metrics.update(out["prediction_set"], y)
         return out
@@ -1599,8 +1600,7 @@ class MinRCPSWrapper(MinCPSWrapper):
                     # Regularized objective: balance coverage probability against set cardinality
                     reg_score = (1.0 - interval_prob) + (self.reg_weight * interval_len)
 
-                    if reg_score < best_reg_score:
-                        best_reg_score = reg_score
+                    best_reg_score = min(best_reg_score, reg_score)
 
             scores[i] = best_reg_score
 
@@ -1653,8 +1653,6 @@ class MinRCPSWrapper(MinCPSWrapper):
 
 class UnimodalityViolationError(RuntimeError):
     """Custom exception raised when a backbone model violates COPOC unimodality constraints."""
-
-    pass
 
 
 class BinomialLACWrapper(L.LightningModule):
@@ -1714,7 +1712,7 @@ class BinomialLACWrapper(L.LightningModule):
         Raises:
             UnimodalityViolationError: If any sample in the batch violates monotonicity.
         """
-        B, K = probs.shape
+        _B, K = probs.shape
         if K <= 2:
             return  # Distributions with 1 or 2 classes are trivially unimodal
 
@@ -2023,7 +2021,7 @@ class RiskControlWrapper(L.LightningModule):
             - If set is non-empty: L(C, y) = min_{c in C} |c - y|
             - If set is empty:     L(C, y) = max_penalty (K - 1)
         """
-        B, K = pred_sets.shape
+        _B, K = pred_sets.shape
 
         # Create positional class matrix: shape (1, K) -> [[0, 1, 2, ..., K-1]]
         class_indices = torch.arange(
@@ -2139,7 +2137,7 @@ class RiskControlWrapper(L.LightningModule):
         x = batch[0]
         logits = self.base_model(x)
         probs = torch.softmax(logits, dim=-1)
-        B, K = probs.shape
+        _B, _K = probs.shape
 
         raw_sets = probs >= self.lambda_hat
 

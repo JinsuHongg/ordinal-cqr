@@ -1,12 +1,13 @@
 import os
-import torch
-import pandas as pd
+
 import lightning as L
+import pandas as pd
+from loguru import logger as lgr_logger
+from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader
 from torchvision import transforms
-from sklearn.model_selection import train_test_split
+
 from ..datasets.adience import AdienceDataset
-from loguru import logger as lgr_logger
 
 VALID_AGES = ['(0, 2)', '(4, 6)', '(8, 12)', '(15, 20)', '(25, 32)', '(38, 43)', '(48, 53)', '(60, 100)']
 AGE_TO_ORDINAL = {k: v for v, k in enumerate(VALID_AGES)}

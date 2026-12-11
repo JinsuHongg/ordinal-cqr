@@ -1,8 +1,7 @@
-import os
 import hydra
-import torch
-import numpy as np
 import pandas as pd
+import torch
+
 from ordinal_cqr.datamodules import FlareHelioviewerRegDataModule
 
 

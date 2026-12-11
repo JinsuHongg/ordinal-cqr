@@ -1,8 +1,8 @@
-import torch
 import lightning as L
+import torch
+from loguru import logger as lgr_logger
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from transformers import get_cosine_schedule_with_warmup
-from loguru import logger as lgr_logger
 
 
 class BaseModule(L.LightningModule):

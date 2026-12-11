@@ -1,8 +1,9 @@
-import os
-import torch
 from pathlib import Path
+
+import torch
 from PIL import Image
 from torch.utils.data import Dataset
+
 
 class EyePACSDataset(Dataset):
     """

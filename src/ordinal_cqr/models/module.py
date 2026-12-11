@@ -1,21 +1,20 @@
 import torch
-import torch.nn as nn
+from torch import nn
 from torchmetrics.regression import R2Score
-from .backbone import (
-    ResNet18Regressor,
-    ResNet34Regressor,
-    ResNet50Regressor,
-    AlexNetRegressor,
-    MobileNetRegressor,
-    ResNet18Cls,
-    ResNet34Cls,
-    ResNet50Cls,
-    ResNet18BinomialCls,
-    ResNet18COPOC,
-)
-from .base import BaseModule
+
+from ..metrics.classification_metrics import MultiClassClassificationMetrics
 from ..metrics.regression_metrics import PerClassQRValidationMetrics
 from ..utils.losses import PinballLoss
+from .backbone import (
+    ResNet18BinomialCls,
+    ResNet18Cls,
+    ResNet18COPOC,
+    ResNet18Regressor,
+    ResNet34Cls,
+    ResNet34Regressor,
+    ResNet50Cls,
+)
+from .base import BaseModule
 
 
 class ResNetMCD(BaseModule):
@@ -109,7 +108,7 @@ class ResNetMCD(BaseModule):
 
         # Freeze BatchNorm layers to keep stats stable
         for module in self.base_model.modules():
-            if isinstance(module, nn.BatchNorm2d) or isinstance(module, nn.BatchNorm1d):
+            if isinstance(module, (nn.BatchNorm2d, nn.BatchNorm1d)):
                 module.eval()
 
         # Run N forward passes
@@ -338,8 +337,6 @@ class ResNetQR(BaseModule):
         # Dynamic return based on your config
         return {str(q): preds[:, i] for i, q in enumerate(self.quantiles)}
 
-
-from ..metrics.classification_metrics import MultiClassClassificationMetrics
 
 class ResNetCls(BaseModule):
     """ResNet for classification."""

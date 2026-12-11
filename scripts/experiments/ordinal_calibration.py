@@ -1,28 +1,35 @@
-import os
 import csv
+import os
+
 import hydra
-from loguru import logger as lgr_logger
-import torch
-# PyTorch 2.6 security monkey-patch for Hydra dict configs
-_original_load = torch.load
-def safe_load(*args, **kwargs):
-    kwargs["weights_only"] = False
-    return _original_load(*args, **kwargs)
-torch.load = safe_load
 import lightning as L
-from lightning.pytorch.loggers import WandbLogger, CSVLogger
+import torch
+from lightning.pytorch.loggers import CSVLogger, WandbLogger
+from loguru import logger as lgr_logger
+
 from ordinal_cqr.datamodules import build_datamodule
 from ordinal_cqr.explainability import (
     APSWrapper,
     BinomialLACWrapper,
-    COPOCWrapper,
     ClsCPWrapper,
+    COPOCWrapper,
     MinCPSWrapper,
     MinRCPSWrapper,
     OrdinalAPSWrapper,
     RiskControlWrapper,
 )
 from ordinal_cqr.models import ResNet18COPOC, ResNetCls
+
+# PyTorch 2.6 security monkey-patch for Hydra dict configs
+_original_load = torch.load
+
+
+def safe_load(*args, **kwargs):
+    kwargs["weights_only"] = False
+    return _original_load(*args, **kwargs)
+
+
+torch.load = safe_load
 
 
 def save_batch_to_csv(file_path, batch_dict, header_written=False):
@@ -36,10 +43,7 @@ def save_batch_to_csv(file_path, batch_dict, header_written=False):
     batch_size = 1
     for k in keys:
         val = batch_dict[k]
-        if hasattr(val, "ndim") and val.ndim > 0:
-            batch_size = len(val)
-            break
-        elif isinstance(val, list):
+        if hasattr(val, "ndim") and val.ndim > 0 or isinstance(val, list):
             batch_size = len(val)
             break
 
@@ -49,9 +53,7 @@ def save_batch_to_csv(file_path, batch_dict, header_written=False):
         for k in keys:
             val = batch_dict[k]
 
-            if hasattr(val, "ndim") and val.ndim == 0:
-                item = val
-            elif not hasattr(val, "__getitem__") or isinstance(val, (int, float)):
+            if hasattr(val, "ndim") and val.ndim == 0 or not hasattr(val, "__getitem__") or isinstance(val, (int, float)):
                 item = val
             else:
                 if len(val) > idx:

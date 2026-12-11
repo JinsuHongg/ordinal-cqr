@@ -1,9 +1,12 @@
 import lightning as L
 import medmnist
+import numpy as np
+import torch
 from medmnist import INFO
+from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader
 from torchvision import transforms
-import torch
+
 
 class OrdinalTargetDataset(torch.utils.data.Dataset):
     """Adapt class-only samples to the canonical ``(X, Z, Y_ord)`` contract."""
@@ -52,10 +55,6 @@ class RetinaMNISTDataModule(L.LightningDataModule):
             full_train = self.DataClass(
                 split='train', transform=self.transform, target_transform=self.target_transform, root=self.data_dir
             )
-            # Stratified split 70/30
-            from sklearn.model_selection import train_test_split
-            import numpy as np
-            
             targets = [full_train[i][1] for i in range(len(full_train))]
             indices = np.arange(len(full_train))
             train_idx, cal_idx = train_test_split(indices, test_size=0.30, stratify=targets, random_state=42)

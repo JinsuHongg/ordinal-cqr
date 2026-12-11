@@ -1,4 +1,5 @@
 import inspect
+
 from omegaconf import OmegaConf
 
 from ordinal_cqr.datamodules.adience import AdienceDataModule

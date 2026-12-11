@@ -1,13 +1,15 @@
 import os
+
 import cv2
-import yaml
+import dask.array as da
 import hydra
 import numpy as np
-# import pandas as pd
-from loguru import logger as lgr_logger
-import dask.array as da
+import yaml
 from dask.delayed import delayed
 from dask.diagnostics.progress import ProgressBar
+
+# import pandas as pd
+from loguru import logger as lgr_logger
 from torchvision.io import read_image
 
 
@@ -148,7 +150,7 @@ def main(cfg):
             "2010/12/06",
             cfg.data.ref_mask_img
             )
-        mask, img, center, radius = create_solar_limb_mask(ref_mask_img_path)
+        mask, _img, _center, _radius = create_solar_limb_mask(ref_mask_img_path)
 
     os.makedirs(os.path.dirname(cfg.data.input_stat_path), exist_ok=True)
 

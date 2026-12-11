@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import torch
 import xarray as xr
+from loguru import logger as lgr_logger
+from omegaconf import OmegaConf
 
 from ordinal_cqr.datasets.surya_zarr import (
     discover_surya_year_groups,
@@ -13,8 +15,7 @@ from ordinal_cqr.datasets.surya_zarr import (
     timestamps_in_surya_year_partition,
     unambiguous_surya_timestamps,
 )
-from loguru import logger as lgr_logger
-from omegaconf import OmegaConf
+
 try:
     from terratorch_surya.datasets.helio import HelioNetCDFDataset
 except ImportError:
@@ -122,11 +123,11 @@ def build_ocqr_flare_manifest_audit(
         "source_index": {
             "path": str(source_path),
             "sha256": hashlib.sha256(source_path.read_bytes()).hexdigest(),
-            "row_count": int(len(raw)),
+            "row_count": len(raw),
         },
         "retained_manifest": {
             "sha256": hashlib.sha256(retained_csv).hexdigest(),
-            "row_count": int(len(retained)),
+            "row_count": len(retained),
             "hash_representation": "UTF-8 CSV after policy filtering; source row order and columns preserved",
             "class_counts": {
                 str(class_id): int((labels == class_id).sum())
