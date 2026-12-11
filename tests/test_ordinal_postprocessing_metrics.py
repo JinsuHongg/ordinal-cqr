@@ -36,7 +36,7 @@ def test_raw_fallback_hull_metrics_have_exact_decomposition() -> None:
     )
     torch.testing.assert_close(result["full_set_rate"], torch.tensor(2.0 / 3.0))
     torch.testing.assert_close(result["ccr"], torch.tensor(1.0))
-    assert result["per_class_count"].tolist() == [0.0, 2.0, 1.0]
+    assert torch.equal(result["per_class_count"], torch.tensor([0.0, 2.0, 1.0]))
     assert torch.isnan(result["per_class_coverage"][0])
     torch.testing.assert_close(
         result["per_class_avg_set_size"][1:], torch.tensor([2.5, 3.0])

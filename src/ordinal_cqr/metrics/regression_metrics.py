@@ -5,7 +5,13 @@ from torchmetrics import Metric
 class PerClassQRValidationMetrics(Metric):
     """Accumulate vectorized per-class quantile-regression diagnostics."""
 
-    def __init__(self, quantiles: list[float], num_classes: int):
+    quantiles: torch.Tensor
+    class_count: torch.Tensor
+    pinball_sum: torch.Tensor
+    coverage_sum: torch.Tensor
+    width_sum: torch.Tensor
+
+    def __init__(self, quantiles: list[float], num_classes: int) -> None:
         super().__init__()
         if num_classes < 1:
             raise ValueError("num_classes must be positive.")
@@ -13,22 +19,22 @@ class PerClassQRValidationMetrics(Metric):
         self.register_buffer(
             "quantiles", torch.tensor(quantiles, dtype=torch.float32), persistent=False
         )
-        self.add_state(
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "class_count",
             default=torch.zeros(num_classes),
             dist_reduce_fx="sum",
         )
-        self.add_state(
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "pinball_sum",
             default=torch.zeros(num_classes, len(quantiles)),
             dist_reduce_fx="sum",
         )
-        self.add_state(
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "coverage_sum",
             default=torch.zeros(num_classes),
             dist_reduce_fx="sum",
         )
-        self.add_state(
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "width_sum",
             default=torch.zeros(num_classes),
             dist_reduce_fx="sum",

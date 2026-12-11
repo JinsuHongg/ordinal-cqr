@@ -9,16 +9,18 @@ class MultiClassClassificationMetrics(Metric):
         num_classes: Number of classes.
     """
 
-    def __init__(self, num_classes: int):
+    conf_matrix: torch.Tensor
+
+    def __init__(self, num_classes: int) -> None:
         super().__init__()
         self.num_classes = num_classes
-        self.add_state(
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "conf_matrix",
             default=torch.zeros(num_classes, num_classes, dtype=torch.long),
             dist_reduce_fx="sum",
         )
 
-    def update(self, preds: torch.Tensor, target: torch.Tensor):
+    def update(self, preds: torch.Tensor, target: torch.Tensor) -> None:
         """Update confusion matrix."""
         preds = torch.argmax(preds, dim=1)
         # Assuming target is not one-hot encoded
@@ -27,7 +29,7 @@ class MultiClassClassificationMetrics(Metric):
             cm[t, p] += 1
         self.conf_matrix += cm
 
-    def compute(self):
+    def compute(self) -> dict[str, torch.Tensor]:
         """Compute all metrics."""
         cm = self.conf_matrix
         tp = cm.diag()
@@ -75,15 +77,20 @@ class ClassificationUQMetrics(Metric):
         num_classes: Number of classes.
     """
 
-    def __init__(self, num_classes: int):
+    coverage: list[torch.Tensor]
+    set_sizes: list[torch.Tensor]
+    sfs: list[torch.Tensor]
+    mdj: list[torch.Tensor]
+
+    def __init__(self, num_classes: int) -> None:
         super().__init__()
         self.num_classes = num_classes
-        self.add_state("coverage", default=[], dist_reduce_fx="cat")
-        self.add_state("set_sizes", default=[], dist_reduce_fx="cat")
-        self.add_state("sfs", default=[], dist_reduce_fx="cat")
-        self.add_state("mdj", default=[], dist_reduce_fx="cat")
+        self.add_state("coverage", default=[], dist_reduce_fx="cat")  # pyright: ignore[reportUnknownMemberType]
+        self.add_state("set_sizes", default=[], dist_reduce_fx="cat")  # pyright: ignore[reportUnknownMemberType]
+        self.add_state("sfs", default=[], dist_reduce_fx="cat")  # pyright: ignore[reportUnknownMemberType]
+        self.add_state("mdj", default=[], dist_reduce_fx="cat")  # pyright: ignore[reportUnknownMemberType]
 
-    def update(self, prediction_sets: torch.Tensor, target: torch.Tensor):
+    def update(self, prediction_sets: torch.Tensor, target: torch.Tensor) -> None:
         """Update metrics state.
 
         Args:
@@ -134,7 +141,7 @@ class ClassificationUQMetrics(Metric):
         self.sfs.append(batch_sfs)
         self.mdj.append(batch_mdj)
 
-    def compute(self):
+    def compute(self) -> dict[str, torch.Tensor]:
         """Compute all UQ metrics."""
         coverage = torch.cat(self.coverage)
         set_sizes = torch.cat(self.set_sizes)
@@ -153,7 +160,25 @@ class ClassificationUQMetrics(Metric):
 class OrdinalCQRMetrics(Metric):
     """Aggregate raw, fallback, hull, and final OCQR evaluation metrics."""
 
-    def __init__(self, num_classes: int):
+    num_samples: torch.Tensor
+    raw_coverage_sum: torch.Tensor
+    final_coverage_sum: torch.Tensor
+    raw_size_sum: torch.Tensor
+    final_size_sum: torch.Tensor
+    raw_empty_count: torch.Tensor
+    raw_fragmented_count: torch.Tensor
+    hull_inflation_sum: torch.Tensor
+    fallback_inflation_sum: torch.Tensor
+    total_inflation_sum: torch.Tensor
+    full_set_count: torch.Tensor
+    final_sfs_sum: torch.Tensor
+    final_mdj_sum: torch.Tensor
+    ccr_count: torch.Tensor
+    per_class_count: torch.Tensor
+    per_class_coverage_sum: torch.Tensor
+    per_class_set_size_sum: torch.Tensor
+
+    def __init__(self, num_classes: int) -> None:
         super().__init__()
         self.num_classes = num_classes
         scalar_states = (
@@ -173,18 +198,20 @@ class OrdinalCQRMetrics(Metric):
             "ccr_count",
         )
         for name in scalar_states:
-            self.add_state(name, default=torch.tensor(0.0), dist_reduce_fx="sum")
-        self.add_state(
+            self.add_state(  # pyright: ignore[reportUnknownMemberType]
+                name, default=torch.tensor(0.0), dist_reduce_fx="sum"
+            )
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "per_class_count",
             default=torch.zeros(num_classes),
             dist_reduce_fx="sum",
         )
-        self.add_state(
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "per_class_coverage_sum",
             default=torch.zeros(num_classes),
             dist_reduce_fx="sum",
         )
-        self.add_state(
+        self.add_state(  # pyright: ignore[reportUnknownMemberType]
             "per_class_set_size_sum",
             default=torch.zeros(num_classes),
             dist_reduce_fx="sum",
@@ -245,7 +272,7 @@ class OrdinalCQRMetrics(Metric):
         target = target.view(-1).long()
         if target.shape[0] != raw.shape[0]:
             raise ValueError("Targets and prediction sets must share the batch size.")
-        torch._assert_async(
+        torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
             ((target >= 0) & (target < self.num_classes)).all(),
             "OCQR targets must be in [0, num_classes).",
         )
@@ -259,10 +286,10 @@ class OrdinalCQRMetrics(Metric):
         raw_sfs = self._segment_count(raw)
         final_sfs = self._segment_count(final)
         final_mdj = self._maximum_disjoint_jump(final)
-        torch._assert_async(
+        torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
             ((~raw) | final).all(), "Final OCQR sets must contain their raw sets."
         )
-        torch._assert_async(
+        torch._assert_async(  # pyright: ignore[reportPrivateUsage, reportPrivateImportUsage]
             ((~fallback) | final).all(),
             "Final OCQR sets must contain the fallback-adjusted sets.",
         )
