@@ -6,15 +6,16 @@ import os
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import hydra
 import lightning as L
 import torch
 from hydra.utils import to_absolute_path
-from lightning.pytorch.loggers import CSVLogger, WandbLogger
-from lightning.pytorch.utilities.rank_zero import rank_zero_only
+from lightning.fabric.utilities.rank_zero import rank_zero_only
+from lightning.pytorch.loggers import CSVLogger, Logger, WandbLogger
 from loguru import logger as lgr_logger
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, OmegaConf
 
 from ordinal_cqr.datamodules import build_datamodule
 from ordinal_cqr.datasets.flare_cls_datasets import build_ocqr_flare_manifest_audit
@@ -27,15 +28,15 @@ from ordinal_cqr.explainability import (
 from ordinal_cqr.models import ResNetMCD, ResNetQR
 
 # PyTorch 2.6 security monkey-patch for Hydra dict configs
-_original_load = torch.load
+_original_load = cast(Any, torch.load)
 
 
-def safe_load(*args, **kwargs):
+def safe_load(*args: Any, **kwargs: Any) -> Any:
     kwargs["weights_only"] = False
     return _original_load(*args, **kwargs)
 
 
-torch.load = safe_load
+cast(Any, torch).load = safe_load
 
 
 def _sha256_file(path: Path) -> str:
@@ -68,7 +69,7 @@ def _git_state() -> tuple[str | None, bool | None]:
 
 
 def _split_provenance(
-    cfg, split_name: str = "cal"
+    cfg: DictConfig, split_name: str = "cal"
 ) -> dict[str, str | None]:
     flare_index = cfg.data.get("flare_index")
     if flare_index is not None and flare_index.get(split_name) is not None:
@@ -95,7 +96,7 @@ def _split_provenance(
     }
 
 
-def _configuration_sha256(cfg) -> str:
+def _configuration_sha256(cfg: DictConfig) -> str:
     resolved_config = OmegaConf.to_container(cfg, resolve=True)
     canonical_config = json.dumps(
         resolved_config, sort_keys=True, separators=(",", ":")
@@ -103,7 +104,7 @@ def _configuration_sha256(cfg) -> str:
     return hashlib.sha256(canonical_config.encode("utf-8")).hexdigest()
 
 
-def build_solar_manifest_audit(cfg) -> dict[str, object]:
+def build_solar_manifest_audit(cfg: DictConfig) -> dict[str, Any]:
     """Build the declared source-to-retained audit for every solar CSV split."""
     flare_index = cfg.data.get("flare_index")
     if flare_index is None:
@@ -117,17 +118,19 @@ def build_solar_manifest_audit(cfg) -> dict[str, object]:
     if any(filename is None for filename in split_files.values()):
         raise ValueError("Solar manifest audit requires train/val/cal/test split files.")
     source_root = Path(to_absolute_path(str(flare_index.path)))
-    policy = {
-        "ordinal_label_column": str(
-            cfg.data.get("ordinal_label_type", "max_goes_class")
-        ),
-        "numeric_target_column": str(
-            cfg.data.get("filter_numeric_target_column", "max_intensity")
-        ),
-        "fq_max_intensity_exclusion_threshold": cfg.data.get(
-            "fq_max_intensity_exclusion_threshold"
-        ),
-        "excluded_goes_classes": list(cfg.data.get("excluded_goes_classes", [])),
+    ordinal_label_column = str(cfg.data.get("ordinal_label_type", "max_goes_class"))
+    numeric_target_column = str(
+        cfg.data.get("filter_numeric_target_column", "max_intensity")
+    )
+    fq_threshold = cfg.data.get("fq_max_intensity_exclusion_threshold")
+    excluded_goes_classes = tuple(
+        str(value) for value in cfg.data.get("excluded_goes_classes", [])
+    )
+    policy: dict[str, Any] = {
+        "ordinal_label_column": ordinal_label_column,
+        "numeric_target_column": numeric_target_column,
+        "fq_max_intensity_exclusion_threshold": fq_threshold,
+        "excluded_goes_classes": list(excluded_goes_classes),
         "filter_stage": "before_image_availability_filtering",
     }
     return {
@@ -138,51 +141,45 @@ def build_solar_manifest_audit(cfg) -> dict[str, object]:
             split_name: build_ocqr_flare_manifest_audit(
                 str(source_root / str(filename)),
                 split_name=split_name,
-                ordinal_label_column=policy["ordinal_label_column"],
-                numeric_target_column=policy["numeric_target_column"],
-                fq_max_intensity=policy["fq_max_intensity_exclusion_threshold"],
-                excluded_goes_classes=tuple(policy["excluded_goes_classes"]),
+                ordinal_label_column=ordinal_label_column,
+                numeric_target_column=numeric_target_column,
+                fq_max_intensity=cast(float | None, fq_threshold),
+                excluded_goes_classes=excluded_goes_classes,
             )
             for split_name, filename in split_files.items()
         },
     }
 
 
-@rank_zero_only
-def save_ordinal_cqr_calibration_metadata(
-    file_path: Path, payload: dict[str, object]
-) -> None:
-    """Atomically persist strict JSON metadata from global rank zero."""
+def _atomic_write_json(file_path: Path, payload: dict[str, Any]) -> None:
     file_path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path = file_path.with_suffix(file_path.suffix + ".tmp")
     with temporary_path.open("w", encoding="utf-8") as stream:
         json.dump(payload, stream, allow_nan=False, indent=2, sort_keys=True)
         stream.write("\n")
     os.replace(temporary_path, file_path)
+
+
+@rank_zero_only
+def save_ordinal_cqr_calibration_metadata(
+    file_path: Path, payload: dict[str, Any]
+) -> None:
+    """Atomically persist strict JSON metadata from global rank zero."""
+    _atomic_write_json(file_path, payload)
 
 
 @rank_zero_only
 def save_ordinal_cqr_evaluation_metrics(
-    file_path: Path, payload: dict[str, object]
+    file_path: Path, payload: dict[str, Any]
 ) -> None:
     """Atomically persist strict JSON evaluation metrics from global rank zero."""
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = file_path.with_suffix(file_path.suffix + ".tmp")
-    with temporary_path.open("w", encoding="utf-8") as stream:
-        json.dump(payload, stream, allow_nan=False, indent=2, sort_keys=True)
-        stream.write("\n")
-    os.replace(temporary_path, file_path)
+    _atomic_write_json(file_path, payload)
 
 
 @rank_zero_only
-def save_solar_manifest_audit(file_path: Path, payload: dict[str, object]) -> None:
+def save_solar_manifest_audit(file_path: Path, payload: dict[str, Any]) -> None:
     """Atomically persist strict JSON source-to-retained solar provenance."""
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = file_path.with_suffix(file_path.suffix + ".tmp")
-    with temporary_path.open("w", encoding="utf-8") as stream:
-        json.dump(payload, stream, allow_nan=False, indent=2, sort_keys=True)
-        stream.write("\n")
-    os.replace(temporary_path, file_path)
+    _atomic_write_json(file_path, payload)
 
 
 def _json_float(value: torch.Tensor) -> float | None:
@@ -194,8 +191,8 @@ def build_ordinal_cqr_evaluation_payload(
     wrapper: OrdinalCQRWrapper,
     calibration_metadata_path: Path,
     configuration_hash: str,
-    cfg,
-) -> dict[str, object]:
+    cfg: DictConfig,
+) -> dict[str, Any]:
     """Build strict-JSON evaluation metrics linked to calibration metadata."""
     metrics = wrapper.get_evaluation_metrics()
     num_samples = int(float(metrics["num_samples"].detach().cpu()))
@@ -211,14 +208,14 @@ def build_ordinal_cqr_evaluation_payload(
         for name, value in metrics.items()
         if name not in vector_keys and name != "num_samples"
     }
-    counts = metrics["per_class_count"].detach().cpu().tolist()
+    counts = [int(v.item()) for v in metrics["per_class_count"].detach().cpu()]
     coverage = metrics["per_class_coverage"].detach().cpu()
     set_sizes = metrics["per_class_avg_set_size"].detach().cpu()
     per_class = [
         {
             "class_id": class_id,
             "class_name": class_name,
-            "count": int(counts[class_id]),
+            "count": counts[class_id],
             "coverage": _json_float(coverage[class_id]),
             "avg_set_size": _json_float(set_sizes[class_id]),
         }
@@ -263,10 +260,10 @@ def build_ordinal_cqr_evaluation_payload(
 
 def build_ordinal_cqr_calibration_payload(
     wrapper: OrdinalCQRWrapper,
-    cfg,
+    cfg: DictConfig,
     checkpoint_identifier: str,
     solar_manifest_audit_path: Path | None = None,
-) -> tuple[dict[str, object], str]:
+) -> tuple[dict[str, Any], str]:
     """Combine method-owned calibration state with run-level provenance."""
     config_hash = _configuration_sha256(cfg)
     code_commit, code_dirty = _git_state()
@@ -277,7 +274,7 @@ def build_ordinal_cqr_calibration_payload(
     clipped_correction_count = (
         negative_correction_count if wrapper.clip_corrections_nonnegative else 0
     )
-    payload: dict[str, object] = {
+    payload: dict[str, Any] = {
         "schema_version": "ocqr-calibration-metadata-v1",
         "method": "ocqr",
         "method_version": "0.3.0",
@@ -356,7 +353,9 @@ def build_ordinal_cqr_calibration_payload(
     return payload, config_hash
 
 
-def save_batch_to_csv(file_path, batch_dict, header_written=False):
+def save_batch_to_csv(
+    file_path: str, batch_dict: dict[str, Any], header_written: bool = False
+) -> None:
     """
     Helper to save a batch of dictionary results to CSV.
     Handles both vectors (per-sample) and scalars (constants).
@@ -368,16 +367,21 @@ def save_batch_to_csv(file_path, batch_dict, header_written=False):
     for k in keys:
         val = batch_dict[k]
         if hasattr(val, "ndim") and val.ndim > 0 or isinstance(val, list):
-            batch_size = len(val)
+            batch_size = len(cast(list[Any], val) if isinstance(val, list) else val)
             break
 
-    rows = []
+    rows: list[dict[str, Any]] = []
     for idx in range(batch_size):
-        row = {}
+        row: dict[str, Any] = {}
         for k in keys:
             val = batch_dict[k]
 
-            if hasattr(val, "ndim") and val.ndim == 0 or not hasattr(val, "__getitem__") or isinstance(val, (int, float)):
+            if (
+                hasattr(val, "ndim")
+                and val.ndim == 0
+                or not hasattr(val, "__getitem__")
+                or isinstance(val, (int, float))
+            ):
                 item = val
             else:
                 if len(val) > idx:
@@ -389,7 +393,7 @@ def save_batch_to_csv(file_path, batch_dict, header_written=False):
                 if item.ndim == 0:
                     item = item.item()
                 else:
-                    item = item.tolist()
+                    item = cast(Any, item).tolist()
 
             row[k] = item
         rows.append(row)
@@ -408,9 +412,9 @@ def save_batch_to_csv(file_path, batch_dict, header_written=False):
     config_name="resnet34_calibration.yaml",
     version_base=None,
 )
-def run_uc_cal(cfg):
-    L.seed_everything(cfg.get("seed", 42), workers=True)
-    methods = cfg.uc.get("methods", ["mcd", "cp", "cqr", "lp"])
+def run_uc_cal(cfg: DictConfig) -> None:
+    L.seed_everything(int(cfg.get("seed", 42)), workers=True)
+    methods = list(cfg.uc.get("methods", ["mcd", "cp", "cqr", "lp"]))
 
     datamodule = build_datamodule(
         cfg, include_thresholds=True, fallback_helioviewer=True
@@ -419,7 +423,7 @@ def run_uc_cal(cfg):
     datamodule.setup(stage="test")
 
     if hasattr(datamodule, "cal_dataloader"):
-        calibration_loader = datamodule.cal_dataloader()
+        calibration_loader = cast(Any, datamodule).cal_dataloader()
     else:
         lgr_logger.warning("No cal_dataloader found, using val_dataloader.")
         calibration_loader = datamodule.val_dataloader()
@@ -427,15 +431,15 @@ def run_uc_cal(cfg):
     test_loader = datamodule.test_dataloader()
 
     # Load Models
-    base_path = cfg.check_point.base
+    base_path = str(cfg.check_point.base)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    mcd = None
-    qr = None
-    qr_pretrained_path = None
-    ordinal_metadata_path = None
-    ordinal_config_hash = None
-    solar_manifest_audit_path = None
+    mcd: ResNetMCD | None = None
+    qr: ResNetQR | None = None
+    qr_pretrained_path: str | None = None
+    ordinal_metadata_path: Path | None = None
+    ordinal_config_hash: str | None = None
+    solar_manifest_audit_path: Path | None = None
 
     if "ordinal_cqr" in methods and "input_zarr_path" in cfg.data:
         audit_config_hash = _configuration_sha256(cfg)
@@ -453,11 +457,14 @@ def run_uc_cal(cfg):
                 "MCD checkpoint is null, skipping MCD-dependent methods."
             )
         else:
-            mcd_pretrained_path = os.path.join(base_path, "mcd", cfg.check_point.mcd)
+            mcd_pretrained_path = os.path.join(base_path, "mcd", str(cfg.check_point.mcd))
             match cfg.check_point.model_type:
                 case "resnet":
-                    mcd = ResNetMCD.load_from_checkpoint(
-                        mcd_pretrained_path, strict=False, weights_only=False
+                    mcd = cast(
+                        ResNetMCD,
+                        cast(Any, ResNetMCD).load_from_checkpoint(
+                            mcd_pretrained_path, strict=False, weights_only=False
+                        ),
                     )
                     mcd.to(device)
                 case _:
@@ -468,20 +475,23 @@ def run_uc_cal(cfg):
         if qr_ckpt is None:
             lgr_logger.warning("QR checkpoint is null, skipping CQR.")
         else:
-            qr_pretrained_path = os.path.join(base_path, qr_ckpt)
+            qr_pretrained_path = os.path.join(base_path, str(qr_ckpt))
             match cfg.check_point.model_type:
                 case "resnet":
-                    qr = ResNetQR.load_from_checkpoint(
-                        qr_pretrained_path, strict=False, weights_only=False
+                    qr = cast(
+                        ResNetQR,
+                        cast(Any, ResNetQR).load_from_checkpoint(
+                            qr_pretrained_path, strict=False, weights_only=False
+                        ),
                     )
                     qr.to(device)
                 case _:
                     raise ValueError(f"Wrong model type: {cfg.check_point.model_type}")
 
     # Initialize Wrappers
-    alpha = cfg.uc.significance_level
+    alpha = float(cfg.uc.significance_level)
 
-    wrappers = {}
+    wrappers: dict[str, L.LightningModule] = {}
 
     if "cp" in methods and mcd is not None:
         wrappers["cp"] = CPWrapper(
@@ -536,18 +546,21 @@ def run_uc_cal(cfg):
     lgr_logger.info(f"Running Calibration for methods: {methods}")
 
     if "cp" in wrappers:
-        wrappers["cp"].calibrate(calibration_loader)
-        lgr_logger.info(f"CP Q_hat: {wrappers['cp'].q_hat.item():.4f}")
+        cp_wrapper = cast(CPWrapper, wrappers["cp"])
+        cp_wrapper.calibrate(calibration_loader)
+        lgr_logger.info(f"CP Q_hat: {cp_wrapper.q_hat.item():.4f}")
 
     if "cqr" in wrappers:
-        wrappers["cqr"].calibrate(calibration_loader)
-        lgr_logger.info(f"CQR Q_hat: {wrappers['cqr'].q_hat.item():.4f}")
+        cqr_wrapper = cast(CQRWrapper, wrappers["cqr"])
+        cqr_wrapper.calibrate(calibration_loader)
+        lgr_logger.info(f"CQR Q_hat: {cqr_wrapper.q_hat.item():.4f}")
 
     if "ordinal_cqr" in wrappers:
-        wrappers["ordinal_cqr"].calibrate(calibration_loader)
+        ordinal_wrapper = cast(OrdinalCQRWrapper, wrappers["ordinal_cqr"])
+        ordinal_wrapper.calibrate(calibration_loader)
         checkpoint_identifier = os.path.basename(str(qr_pretrained_path))
         payload, config_hash = build_ordinal_cqr_calibration_payload(
-            wrappers["ordinal_cqr"],
+            ordinal_wrapper,
             cfg,
             checkpoint_identifier,
             solar_manifest_audit_path=solar_manifest_audit_path,
@@ -561,27 +574,27 @@ def run_uc_cal(cfg):
         lgr_logger.info(f"OrdinalCQR calibrated; metadata saved to {metadata_path}.")
 
     if "lp" in wrappers:
-        wrappers["lp"].fit_laplace(calibration_loader)
+        cast(LaplaceWrapper, wrappers["lp"]).fit_laplace(calibration_loader)
 
     # Prediction --------------------------------------------------------------
     lgr_logger.info("Running Prediction on Test Set...")
 
     # Initialize Loggers
-    loggers = []
+    loggers: list[Logger] = []
 
     # Wandb Logger (optional; offline by default when enabled)
     if cfg.get("wandb") and cfg.wandb.get("enabled", True):
         wandb_logger = WandbLogger(
-            project=cfg.wandb.get("project", "ordinal-cqr"),
+            project=str(cfg.wandb.get("project", "ordinal-cqr")),
             entity=cfg.wandb.get("entity", None),
-            offline=cfg.wandb.get("offline", True),
+            offline=bool(cfg.wandb.get("offline", True)),
             name=f"calibration_run_{cfg.experiment.task}",
-            save_dir=cfg.wandb.get("save_dir", "./wandb_logs"),
+            save_dir=str(cfg.wandb.get("save_dir", "./wandb_logs")),
         )
         loggers.append(wandb_logger)
 
     # CSV Logger
-    csv_logger = CSVLogger(save_dir=cfg.uc.csv_path, name="summary")
+    csv_logger = CSVLogger(save_dir=str(cfg.uc.csv_path), name="summary")
     loggers.append(csv_logger)
 
     trainer = L.Trainer(
@@ -590,23 +603,30 @@ def run_uc_cal(cfg):
         logger=loggers,  # Pass the list of loggers
     )
 
-    results = {}
+    results: dict[str, list[dict[str, Any]]] = {}
 
     if "mcd" in methods and mcd is not None:
-        results["mcd"] = trainer.predict(mcd, test_loader)
+        results["mcd"] = cast(
+            list[dict[str, Any]], trainer.predict(mcd, test_loader) or []
+        )
 
     if "cp" in wrappers:
-        results["cp"] = trainer.predict(wrappers["cp"], test_loader)
+        results["cp"] = cast(
+            list[dict[str, Any]], trainer.predict(wrappers["cp"], test_loader) or []
+        )
 
     if "cqr" in wrappers:
-        results["cqr"] = trainer.predict(wrappers["cqr"], test_loader)
+        results["cqr"] = cast(
+            list[dict[str, Any]], trainer.predict(wrappers["cqr"], test_loader) or []
+        )
 
     if "ordinal_cqr" in wrappers:
-        trainer.test(wrappers["ordinal_cqr"], test_loader)
+        ordinal_wrapper = cast(OrdinalCQRWrapper, wrappers["ordinal_cqr"])
+        trainer.test(ordinal_wrapper, test_loader)
         if ordinal_metadata_path is None or ordinal_config_hash is None:
             raise RuntimeError("OrdinalCQR calibration metadata linkage is missing.")
         evaluation_payload = build_ordinal_cqr_evaluation_payload(
-            wrappers["ordinal_cqr"],
+            ordinal_wrapper,
             ordinal_metadata_path,
             ordinal_config_hash,
             cfg,
@@ -616,17 +636,22 @@ def run_uc_cal(cfg):
         )
         save_ordinal_cqr_evaluation_metrics(evaluation_path, evaluation_payload)
         lgr_logger.info(f"OrdinalCQR evaluation metrics saved to {evaluation_path}.")
-        results["ordinal_cqr"] = trainer.predict(wrappers["ordinal_cqr"], test_loader)
+        results["ordinal_cqr"] = cast(
+            list[dict[str, Any]],
+            trainer.predict(ordinal_wrapper, test_loader) or [],
+        )
 
     if "lp" in wrappers:
-        results["lp"] = trainer.predict(wrappers["lp"], test_loader)
+        results["lp"] = cast(
+            list[dict[str, Any]], trainer.predict(wrappers["lp"], test_loader) or []
+        )
 
     # Save Results ---
     lgr_logger.info("Saving results to CSV...")
 
     for method, preds in results.items():
         path = os.path.join(
-            cfg.uc.csv_path, f"{method}_alpha{alpha}_result_testset.csv"
+            str(cfg.uc.csv_path), f"{method}_alpha{alpha}_result_testset.csv"
         )
         for i, batch_res in enumerate(preds):
             save_batch_to_csv(path, batch_res, header_written=(i > 0))

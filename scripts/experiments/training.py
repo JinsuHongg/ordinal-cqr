@@ -8,13 +8,14 @@ import subprocess
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, cast
 
 import hydra
 import lightning as L
 import torch
 from lightning.pytorch import Trainer
 from loguru import logger as lgr_logger
-from omegaconf import OmegaConf
+from omegaconf import DictConfig, ListConfig, OmegaConf
 
 from ordinal_cqr.datamodules import build_datamodule
 from ordinal_cqr.models import ResNetCls, ResNetMCD, ResNetQR
@@ -23,10 +24,10 @@ from ordinal_cqr.utils import build_callbacks, build_wandb
 # PyTorch 2.6 changed torch.load to weights_only=True by default.
 # This breaks PyTorch Lightning checkpoint loading for Hydra config dicts.
 # We globally patch torch.load to bypass this local security restriction.
-_original_load = torch.load
+_original_load = cast(Any, torch.load)
 
 
-def _patched_load(*args, **kwargs):
+def _patched_load(*args: Any, **kwargs: Any) -> Any:
     if "weights_only" in kwargs:
         kwargs["weights_only"] = False
     else:
@@ -35,7 +36,7 @@ def _patched_load(*args, **kwargs):
     return _original_load(*args, **kwargs)
 
 
-torch.load = _patched_load
+cast(Any, torch).load = _patched_load
 
 torch.set_float32_matmul_precision("medium")
 
@@ -44,7 +45,7 @@ def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-def _atomic_json(path: Path, payload: dict) -> None:
+def _atomic_json(path: Path, payload: dict[str, Any]) -> None:
     """Write strict JSON without exposing a partially written status file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + ".tmp")
@@ -56,11 +57,16 @@ def _atomic_json(path: Path, payload: dict) -> None:
     os.replace(temporary, path)
 
 
-def _resolved_config_payload(cfg) -> tuple[dict, str, str]:
-    payload = OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
+def _resolved_config_payload(cfg: DictConfig) -> tuple[dict[str, Any], str, str]:
+    payload = cast(
+        dict[str, Any],
+        OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True),
+    )
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     protocol = copy.deepcopy(payload)
-    protocol.get("model", {}).pop("save_ckpt_path", None)
+    model_section = protocol.get("model")
+    if isinstance(model_section, dict):
+        cast(dict[str, Any], model_section).pop("save_ckpt_path", None)
     protocol_canonical = json.dumps(
         protocol, sort_keys=True, separators=(",", ":")
     )
@@ -96,7 +102,9 @@ def _git_metadata() -> dict[str, object]:
     return {"code_commit": commit, "git_dirty": dirty}
 
 
-def _initialize_training_run(cfg) -> tuple[Path | None, dict | None, float]:
+def _initialize_training_run(
+    cfg: DictConfig,
+) -> tuple[Path | None, dict[str, Any] | None, float]:
     """Persist resolved Surya training identity when launched by the Slurm wrapper."""
     started = time.time()
     value = os.getenv("SURYA_RUN_DIR")
@@ -109,7 +117,7 @@ def _initialize_training_run(cfg) -> tuple[Path | None, dict | None, float]:
         OmegaConf.to_yaml(cfg, resolve=True), encoding="utf-8"
     )
     split_audit = run_dir / "split_audit.json"
-    provenance = {
+    provenance: dict[str, Any] = {
         "schema_version": "surya-training-run-v1",
         "status": "started",
         "dataset": "solar_flare",
@@ -152,7 +160,7 @@ def _initialize_training_run(cfg) -> tuple[Path | None, dict | None, float]:
 
 def _finish_training_run(
     run_dir: Path | None,
-    provenance: dict | None,
+    provenance: dict[str, Any] | None,
     started: float,
     *,
     trainer: Trainer | None = None,
@@ -178,7 +186,8 @@ def _finish_training_run(
             "updated_at": _utc_now(),
         }
     else:
-        checkpoint = trainer.checkpoint_callback
+        assert trainer is not None
+        checkpoint = cast(Any, trainer.checkpoint_callback)
         best_score = checkpoint.best_model_score
         provenance.update(
             {
@@ -201,15 +210,15 @@ def _finish_training_run(
     _atomic_json(run_dir / "run_status.json", status)
 
 
-def load_config(config_path):
+def load_config(config_path: str | Path) -> DictConfig | ListConfig:
     with open(config_path, "r") as f:
         cfg = OmegaConf.load(f)
     lgr_logger.info(f"Loaded config from {config_path}")
     return cfg
 
 
-def build_model(cfg):
-    module_type = cfg.model.module_type
+def build_model(cfg: DictConfig) -> L.LightningModule:
+    module_type = str(cfg.model.module_type)
 
     if module_type == "mcd":
         return ResNetMCD(
@@ -221,7 +230,7 @@ def build_model(cfg):
             scheduler_dict=cfg.scheduler,
         )
 
-    elif module_type == "qr":
+    if module_type == "qr":
         return ResNetQR(
             model_type=cfg.model.type,
             module_dict=cfg.model.get(cfg.model.module_type),
@@ -230,7 +239,7 @@ def build_model(cfg):
             scheduler_dict=cfg.scheduler,
         )
 
-    elif module_type == "cls":
+    if module_type == "cls":
         return ResNetCls(
             model_type=cfg.model.type,
             base_model_dict=cfg.model.get(cfg.model.type),
@@ -239,8 +248,10 @@ def build_model(cfg):
             loss_dict=cfg.model.get("loss"),
         )
 
+    raise ValueError(f"Unsupported module_type: {module_type}")
 
-def _fit(cfg) -> Trainer:
+
+def _fit(cfg: DictConfig) -> Trainer:
     datamodule = build_datamodule(cfg, include_sampling_strategy=True)
 
     # Load model
@@ -269,7 +280,7 @@ def _fit(cfg) -> Trainer:
 
     lgr_logger.info("Start training...")
     ckpt = (
-        os.path.join(cfg.model.save_ckpt_path, cfg.model.ckpt)
+        os.path.join(str(cfg.model.save_ckpt_path), str(cfg.model.ckpt))
         if cfg.model.ckpt
         else None
     )
@@ -282,7 +293,7 @@ def _fit(cfg) -> Trainer:
     config_name="QR_resnet18_train_surya_bench",
     version_base=None,
 )
-def train(cfg):
+def train(cfg: DictConfig) -> None:
     L.seed_everything(int(cfg.seed), workers=True)
     run_dir, provenance, started = _initialize_training_run(cfg)
     try:

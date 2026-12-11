@@ -51,8 +51,8 @@ def run_validation() -> dict[str, object]:
     )
     wrapper.calibrate(calibration)
     metadata = wrapper.get_calibration_metadata()
-    assert metadata.counts.tolist() == [2, 2, 0]
-    assert metadata.requested_ranks.tolist() == [2, 2, 1]
+    assert torch.equal(metadata.counts, torch.tensor([2, 2, 0]))
+    assert torch.equal(metadata.requested_ranks, torch.tensor([2, 2, 1]))
     assert float(metadata.corrections[0]) == -0.25
     assert metadata.tie_counts[0].item() == 2
     assert torch.isinf(metadata.corrections[2])
@@ -63,8 +63,12 @@ def run_validation() -> dict[str, object]:
     fragmented = wrapper.predict_step(
         (torch.tensor([[1.6, 0.4]]), torch.tensor([1.0]), torch.tensor([1])), 0
     )
-    assert fragmented["raw_prediction_set"].tolist() == [[True, False, True]]
-    assert fragmented["prediction_set"].tolist() == [[True, True, True]]
+    assert torch.equal(
+        fragmented["raw_prediction_set"], torch.tensor([[True, False, True]])
+    )
+    assert torch.equal(
+        fragmented["prediction_set"], torch.tensor([[True, True, True]])
+    )
 
     # A negative correction can make the inverted numeric acceptance interval
     # empty. The canonical fallback then produces the full label space.
@@ -81,7 +85,9 @@ def run_validation() -> dict[str, object]:
     boundary = wrapper.predict_step(
         (torch.tensor([[0.75, 0.75]]), torch.tensor([0.5]), torch.tensor([1])), 0
     )
-    assert boundary["raw_prediction_set"].tolist() == [[False, True, False]]
+    assert torch.equal(
+        boundary["raw_prediction_set"], torch.tensor([[False, True, False]])
+    )
 
     return {
         "schema_version": "ocqr-synthetic-validation-v1",
@@ -105,7 +111,7 @@ def run_validation() -> dict[str, object]:
             "empty_raw_full_fallback": True,
             "right_boundary": True,
         },
-        "calibration_counts": metadata.counts.tolist(),
+        "calibration_counts": [int(v.item()) for v in metadata.counts],
         "corrections": [
             "+inf" if torch.isinf(value) else float(value)
             for value in metadata.corrections

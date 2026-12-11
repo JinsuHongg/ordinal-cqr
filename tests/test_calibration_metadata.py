@@ -1,16 +1,17 @@
 import json
 import tempfile
 from pathlib import Path
+from typing import Any, cast
 
 import torch
-from lightning.pytorch.utilities.rank_zero import rank_zero_only
+from lightning.fabric.utilities.rank_zero import rank_zero_only
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader, TensorDataset
 
 from ordinal_cqr.explainability.poshoc_uc import OrdinalCQRWrapper
 from ordinal_cqr.metrics.classification_metrics import OrdinalCQRMetrics
 from scripts.experiments.calibration import (
-    _split_provenance,
+    _split_provenance,  # pyright: ignore[reportPrivateUsage]
     build_ordinal_cqr_calibration_payload,
     build_ordinal_cqr_evaluation_payload,
     save_ordinal_cqr_calibration_metadata,
@@ -109,20 +110,21 @@ def test_metadata_buffers_survive_state_dict_round_trip() -> None:
     restored.load_state_dict(calibrated.state_dict())
     metadata = restored.get_calibration_metadata()
 
-    assert metadata.counts.tolist() == [2, 1, 0]
-    assert metadata.requested_ranks.tolist() == [2, 1, 1]
-    assert metadata.empty.tolist() == [False, False, True]
+    assert torch.equal(metadata.counts, torch.tensor([2, 1, 0]))
+    assert torch.equal(metadata.requested_ranks, torch.tensor([2, 1, 1]))
+    assert torch.equal(metadata.empty, torch.tensor([False, False, True]))
 
 
 def test_nonzero_rank_does_not_write_metadata() -> None:
-    original_rank = rank_zero_only.rank
+    rank_helper = cast(Any, rank_zero_only)
+    original_rank = rank_helper.rank
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "metadata.json"
         try:
-            rank_zero_only.rank = 1
+            rank_helper.rank = 1
             save_ordinal_cqr_calibration_metadata(path, {"ok": True})
         finally:
-            rank_zero_only.rank = original_rank
+            rank_helper.rank = original_rank
         assert not path.exists()
 
 
