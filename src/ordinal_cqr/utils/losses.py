@@ -15,14 +15,14 @@ class PinballLoss(nn.Module):
         quantiles: List of quantiles to estimate.
     """
 
-    def __init__(self, quantiles: list[float], reduction: str = "mean"):
-        super().__init__()
+    def __init__(self, quantiles: list[float], reduction: str = "mean") -> None:
+        super().__init__()  # type: ignore[no-untyped-call]
         if reduction not in {"mean", "none"}:
             raise ValueError("reduction must be either 'mean' or 'none'.")
         self.quantiles = quantiles
         self.reduction = reduction
 
-    def forward(self, preds, target):
+    def forward(self, preds: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
         """Calculates the pinball loss.
 
         Args:
@@ -30,10 +30,8 @@ class PinballLoss(nn.Module):
             target: Ground truth values of shape (Batch).
 
         Returns:
-            The calculated mean pinball loss.
+            The calculated pinball loss tensor.
         """
-        # Ensure target shape matches preds for broadcasting
-        # Target: [Batch] -> [Batch, 1]
         target = target.view(-1, 1)
 
         errors = target - preds

@@ -5,4 +5,6 @@ package search path so serialized references such as ``ocqr_solar.models``
 continue to resolve without duplicating the implementation.
 """
 
-from ordinal_cqr import __path__ as __path__
+import ordinal_cqr
+
+__path__: list[str] = list(ordinal_cqr.__path__)

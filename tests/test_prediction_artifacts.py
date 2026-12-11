@@ -1,8 +1,10 @@
+from typing import Any
+
 from ordinal_cqr.experiments.prediction_artifacts import evaluate
 
 
-def test_structural_metrics_distinguish_fragmented_and_empty_variants():
-    rows = [
+def test_structural_metrics_distinguish_fragmented_and_empty_variants() -> None:
+    rows: list[dict[str, Any]] = [
         {
             "sample_id": "contiguous-covered",
             "Y_ord": 0,
