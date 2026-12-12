@@ -216,7 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
-AGENTS.md
 
 # Project-specific ignores
 assets/
