@@ -1,0 +1,64 @@
+step1a:
+  output_root: /scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a
+  datasets:
+    - retinamnist
+    - utkface
+  seeds: [0, 1, 2, 3, 4]
+  alphas: [0.05, 0.10, 0.15, 0.20]
+
+  defaults:
+    apply_empty_fallback: false
+    apply_ordinal_hull: false
+    aps_randomized: true
+    aps_disallow_zero_sets: false
+    raps_k_reg_grid: [1, 2, 3]
+    raps_lam_grid: [0.0, 0.001, 0.01, 0.05, 0.1, 0.2]
+    clustered_num_clusters: 2
+    clustered_score_type: aps
+    clustered_min_samples: 4
+
+  methods:
+    lac:
+      base_method: lac
+      apply_empty_fallback: false
+      apply_ordinal_hull: false
+    m_lac:
+      base_method: m_lac
+      apply_empty_fallback: false
+      apply_ordinal_hull: false
+    m_lac_hull:
+      base_method: m_lac
+      apply_empty_fallback: true
+      apply_ordinal_hull: true
+    aps:
+      base_method: aps
+      apply_empty_fallback: false
+      apply_ordinal_hull: false
+    m_aps:
+      base_method: m_aps
+      apply_empty_fallback: false
+      apply_ordinal_hull: false
+    m_aps_hull:
+      base_method: m_aps
+      apply_empty_fallback: true
+      apply_ordinal_hull: true
+    oaps:
+      base_method: oaps
+      apply_empty_fallback: false
+      apply_ordinal_hull: false
+    m_oaps:
+      base_method: m_oaps
+      apply_empty_fallback: false
+      apply_ordinal_hull: false
+    m_oaps_hull:
+      base_method: m_oaps
+      apply_empty_fallback: false
+      apply_ordinal_hull: true
+    raps:
+      base_method: raps
+      apply_empty_fallback: false
+      apply_ordinal_hull: false
+    clustered:
+      base_method: clustered
+      apply_empty_fallback: false
+      apply_ordinal_hull: false

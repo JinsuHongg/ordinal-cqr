@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib.util
+import json
 from pathlib import Path
 from typing import Any, cast
 
@@ -230,15 +231,32 @@ def test_step1a_calibrate_suite_end_to_end(tmp_path: Path) -> None:
     }
     cast(Any, torch).save(payload, cache_dir / "retinamnist_seed0_logits.pt")
 
+    cfg_path = Path(__file__).parents[1] / "configs/cls/CLS_step1a_eval.yaml"
+    cfg = STEP1A.load_step1a_config(cfg_path)
+    method_specs = cast(dict[str, dict[str, Any]], cfg["methods"])
+    assert method_specs["m_lac_hull"]["apply_empty_fallback"] is True
+    assert method_specs["m_lac_hull"]["apply_ordinal_hull"] is True
+    assert method_specs["m_oaps_hull"]["apply_empty_fallback"] is False
+    assert method_specs["m_oaps_hull"]["apply_ordinal_hull"] is True
+
     STEP1A.run_calibrate_suite(
         output_root=tmp_path,
         datasets=["retinamnist"],
         seeds=[0],
         alphas=[0.10],
-        methods=list(STEP1A.ALL_METHODS),
+        methods=list(method_specs.keys()),
+        method_specs=method_specs,
+        defaults=cast(dict[str, Any], cfg["defaults"]),
         update_readme=True,
     )
     assert (tmp_path / "summary" / "step1a_summary.csv").is_file()
     assert (tmp_path / "summary" / "step1a_per_class_ci.csv").is_file()
     assert (tmp_path / "summary" / "step1a_set_size_dist.csv").is_file()
     assert (tmp_path / "README.md").is_file()
+    meta = json.loads(
+        (tmp_path / "metrics" / "retinamnist_m_lac_hull_alpha0.10_seed0_metrics.json").read_text()
+    )
+    assert meta["method_meta"]["postprocessing"] == {
+        "apply_empty_fallback": True,
+        "apply_ordinal_hull": True,
+    }

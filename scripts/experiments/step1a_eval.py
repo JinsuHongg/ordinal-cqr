@@ -18,6 +18,7 @@ import numpy as np
 import torch
 from loguru import logger
 from medmnist import INFO  # pyright: ignore[reportMissingTypeStubs]
+from omegaconf import OmegaConf
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from torchvision import models, transforms  # pyright: ignore[reportMissingTypeStubs]
@@ -54,7 +55,19 @@ ALL_METHODS: tuple[str, ...] = (
     "raps",
     "clustered",
 )
-MONDRIAN_HULL_METHODS: set[str] = {"m_lac_hull", "m_aps_hull", "m_oaps_hull"}
+DEFAULT_METHOD_SPECS: dict[str, dict[str, Any]] = {
+    "lac": {"base_method": "lac", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+    "m_lac": {"base_method": "m_lac", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+    "m_lac_hull": {"base_method": "m_lac", "apply_empty_fallback": True, "apply_ordinal_hull": True},
+    "aps": {"base_method": "aps", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+    "m_aps": {"base_method": "m_aps", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+    "m_aps_hull": {"base_method": "m_aps", "apply_empty_fallback": True, "apply_ordinal_hull": True},
+    "oaps": {"base_method": "oaps", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+    "m_oaps": {"base_method": "m_oaps", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+    "m_oaps_hull": {"base_method": "m_oaps", "apply_empty_fallback": False, "apply_ordinal_hull": True},
+    "raps": {"base_method": "raps", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+    "clustered": {"base_method": "clustered", "apply_empty_fallback": False, "apply_ordinal_hull": False},
+}
 
 
 class _ManifestImageDataset(Dataset[tuple[torch.Tensor, int, float, str]]):
@@ -263,7 +276,8 @@ def _classwise_quantiles(
 
 def _run_method_on_cached_probs(
     *,
-    method: str,
+    method_spec: dict[str, Any],
+    defaults: dict[str, Any],
     val_probs: torch.Tensor,
     val_y: torch.Tensor,
     cal_probs: torch.Tensor,
@@ -273,117 +287,150 @@ def _run_method_on_cached_probs(
     alpha: float,
     seed: int,
 ) -> dict[str, Any]:
-    """Calibrate and predict a single method on cached validation/cal/test probs."""
+    """Calibrate and predict a single configured method on cached probabilities."""
+    base_method = str(method_spec["base_method"])
+    apply_empty_fallback = bool(
+        method_spec.get(
+            "apply_empty_fallback", defaults.get("apply_empty_fallback", False)
+        )
+    )
+    apply_ordinal_hull = bool(
+        method_spec.get("apply_ordinal_hull", defaults.get("apply_ordinal_hull", False))
+    )
+    aps_randomized = bool(defaults.get("aps_randomized", True))
+    aps_disallow_zero_sets = bool(defaults.get("aps_disallow_zero_sets", False))
+
     gen = torch.Generator().manual_seed(seed * 1009 + round(alpha * 1000))
     cal_start = time.perf_counter()
-    extra_meta: dict[str, Any] = {}
+    extra_meta: dict[str, Any] = {
+        "base_method": base_method,
+        "postprocessing": {
+            "apply_empty_fallback": apply_empty_fallback,
+            "apply_ordinal_hull": apply_ordinal_hull,
+        },
+    }
 
-    if method == "lac":
+    if base_method == "lac":
         cal_scores = 1.0 - cal_probs.gather(1, cal_y.view(-1, 1)).squeeze(1)
         q_hat = _exact_augmented_quantile(cal_scores, alpha)
         cal_seconds = time.perf_counter() - cal_start
         inf_start = time.perf_counter()
         raw_sets = test_probs >= (1.0 - q_hat)
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
+        )
         inf_seconds = time.perf_counter() - inf_start
-        final_sets = raw_sets
-        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
         extra_meta["q_hat"] = float(q_hat.item())
-    elif method in {"m_lac", "m_lac_hull"}:
+    elif base_method == "m_lac":
         cal_scores = 1.0 - cal_probs.gather(1, cal_y.view(-1, 1)).squeeze(1)
         q_hats = _classwise_quantiles(cal_scores, cal_y, num_classes, alpha)
         cal_seconds = time.perf_counter() - cal_start
         inf_start = time.perf_counter()
         raw_sets = test_probs >= (1.0 - q_hats.unsqueeze(0))
-        if method == "m_lac_hull":
-            post = apply_ordinal_postprocessing(
-                raw_sets, apply_empty_fallback=True, apply_ordinal_hull=True
-            )
-            final_sets = post["final"]
-            fallback_act = post["fallback_activated"]
-            hull_act = post["hull_activated"]
-        else:
-            final_sets = raw_sets
-            fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-            hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
+        )
         inf_seconds = time.perf_counter() - inf_start
         extra_meta["q_hats"] = [float(v.item()) for v in q_hats]
-    elif method == "aps":
-        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+    elif base_method == "aps":
+        u_cal = (
+            torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+            if aps_randomized
+            else None
+        )
         cal_scores = _aps_scores(cal_probs, u=u_cal).gather(1, cal_y.view(-1, 1)).squeeze(1)
         q_hat = _exact_augmented_quantile(cal_scores, alpha)
         cal_seconds = time.perf_counter() - cal_start
         inf_start = time.perf_counter()
         raw_sets = randomized_aps_prediction_sets(
-            test_probs, q_hat, randomized=True, disallow_zero_sets=False, generator=gen
+            test_probs,
+            q_hat,
+            randomized=aps_randomized,
+            disallow_zero_sets=aps_disallow_zero_sets,
+            generator=gen,
+        )
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
         )
         inf_seconds = time.perf_counter() - inf_start
-        final_sets = raw_sets
-        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
         extra_meta["q_hat"] = float(q_hat.item())
-    elif method in {"m_aps", "m_aps_hull"}:
-        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+    elif base_method == "m_aps":
+        u_cal = (
+            torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+            if aps_randomized
+            else None
+        )
         cal_scores = _aps_scores(cal_probs, u=u_cal).gather(1, cal_y.view(-1, 1)).squeeze(1)
         q_hats = _classwise_quantiles(cal_scores, cal_y, num_classes, alpha)
         cal_seconds = time.perf_counter() - cal_start
         inf_start = time.perf_counter()
         raw_sets = randomized_aps_prediction_sets(
-            test_probs, q_hats, randomized=True, disallow_zero_sets=False, generator=gen
+            test_probs,
+            q_hats,
+            randomized=aps_randomized,
+            disallow_zero_sets=aps_disallow_zero_sets,
+            generator=gen,
         )
-        if method == "m_aps_hull":
-            post = apply_ordinal_postprocessing(
-                raw_sets, apply_empty_fallback=True, apply_ordinal_hull=True
-            )
-            final_sets = post["final"]
-            fallback_act = post["fallback_activated"]
-            hull_act = post["hull_activated"]
-        else:
-            final_sets = raw_sets
-            fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-            hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
+        )
         inf_seconds = time.perf_counter() - inf_start
         extra_meta["q_hats"] = [float(v.item()) for v in q_hats]
-    elif method == "oaps":
+    elif base_method == "oaps":
         cal_scores = oaps_entry_scores(cal_probs).gather(1, cal_y.view(-1, 1)).squeeze(1)
         q_hat = _exact_augmented_quantile(cal_scores, alpha)
         cal_seconds = time.perf_counter() - cal_start
         inf_start = time.perf_counter()
         raw_sets = oaps_prediction_sets(test_probs, q_hat)
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
+        )
         inf_seconds = time.perf_counter() - inf_start
-        final_sets = raw_sets
-        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
         extra_meta["q_hat"] = float(q_hat.item())
-    elif method in {"m_oaps", "m_oaps_hull"}:
+    elif base_method == "m_oaps":
         cal_scores = oaps_entry_scores(cal_probs).gather(1, cal_y.view(-1, 1)).squeeze(1)
         q_hats = _classwise_quantiles(cal_scores, cal_y, num_classes, alpha)
         cal_seconds = time.perf_counter() - cal_start
         inf_start = time.perf_counter()
         raw_sets = oaps_entry_scores(test_probs) <= q_hats.unsqueeze(0)
-        if method == "m_oaps_hull":
-            post = apply_ordinal_postprocessing(
-                raw_sets, apply_empty_fallback=False, apply_ordinal_hull=True
-            )
-            final_sets = post["final"]
-            fallback_act = post["fallback_activated"]
-            hull_act = post["hull_activated"]
-        else:
-            final_sets = raw_sets
-            fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-            hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
+        )
         inf_seconds = time.perf_counter() - inf_start
         extra_meta["q_hats"] = [float(v.item()) for v in q_hats]
-    elif method == "raps":
+    elif base_method == "raps":
+        k_reg_grid = [int(v) for v in defaults.get("raps_k_reg_grid", [1, 2, 3])]
+        lam_grid = [
+            float(v)
+            for v in defaults.get("raps_lam_grid", [0.0, 0.001, 0.01, 0.05, 0.1, 0.2])
+        ]
         k_reg, lam = tune_raps_hyperparameters(
             val_probs,
             val_y,
             alpha=alpha,
-            randomized=True,
-            disallow_zero_sets=False,
+            k_reg_grid=k_reg_grid,
+            lam_grid=lam_grid,
+            randomized=aps_randomized,
+            disallow_zero_sets=aps_disallow_zero_sets,
             seed=seed,
         )
-        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+        u_cal = (
+            torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+            if aps_randomized
+            else None
+        )
         cal_scores = (
             raps_scores(cal_probs, k_reg=k_reg, lam=lam, u=u_cal)
             .gather(1, cal_y.view(-1, 1))
@@ -397,51 +444,80 @@ def _run_method_on_cached_probs(
             q_hat,
             k_reg=k_reg,
             lam=lam,
-            randomized=True,
-            disallow_zero_sets=False,
+            randomized=aps_randomized,
+            disallow_zero_sets=aps_disallow_zero_sets,
             generator=gen,
         )
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
+        )
         inf_seconds = time.perf_counter() - inf_start
-        final_sets = raw_sets
-        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
         extra_meta.update({"k_reg": k_reg, "lam": lam, "q_hat": float(q_hat.item())})
-    elif method == "clustered":
+    elif base_method == "clustered":
+        score_type = str(defaults.get("clustered_score_type", "aps"))
         wrapper = ClusteredConformalWrapper(
             torch.nn.Identity(),
             num_classes=num_classes,
             alpha=alpha,
-            num_clusters=2,
-            score_type="aps",
-            randomized=True,
+            num_clusters=int(defaults.get("clustered_num_clusters", 2)),
+            score_type="lac" if score_type == "lac" else "aps",
+            min_cluster_samples=int(defaults.get("clustered_min_samples", 4)),
+            randomized=aps_randomized,
             seed=seed,
         )
-        u_val = torch.rand((val_probs.shape[0], 1), generator=gen, dtype=val_probs.dtype)
-        val_scores = _aps_scores(val_probs, u=u_val).gather(1, val_y.view(-1, 1)).squeeze(1)
+        u_val = (
+            torch.rand((val_probs.shape[0], 1), generator=gen, dtype=val_probs.dtype)
+            if aps_randomized and score_type == "aps"
+            else None
+        )
+        val_scores = (
+            (1.0 - val_probs if score_type == "lac" else _aps_scores(val_probs, u=u_val))
+            .gather(1, val_y.view(-1, 1))
+            .squeeze(1)
+        )
         wrapper.fit_clusters_from_scores(val_scores, val_y)
-        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
-        cal_scores = _aps_scores(cal_probs, u=u_cal).gather(1, cal_y.view(-1, 1)).squeeze(1)
+        u_cal = (
+            torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+            if aps_randomized and score_type == "aps"
+            else None
+        )
+        cal_scores = (
+            (1.0 - cal_probs if score_type == "lac" else _aps_scores(cal_probs, u=u_cal))
+            .gather(1, cal_y.view(-1, 1))
+            .squeeze(1)
+        )
         wrapper.calibrate_from_scores(cal_scores, cal_y)
         cal_seconds = time.perf_counter() - cal_start
         inf_start = time.perf_counter()
-        u_test = torch.rand((test_probs.shape[0], 1), generator=gen, dtype=test_probs.dtype)
-        raw_sets = _aps_scores(test_probs, u=u_test) <= wrapper.q_hats.unsqueeze(0)
+        u_test = (
+            torch.rand((test_probs.shape[0], 1), generator=gen, dtype=test_probs.dtype)
+            if aps_randomized and score_type == "aps"
+            else None
+        )
+        test_scores = (
+            1.0 - test_probs if score_type == "lac" else _aps_scores(test_probs, u=u_test)
+        )
+        raw_sets = test_scores <= wrapper.q_hats.unsqueeze(0)
+        post = apply_ordinal_postprocessing(
+            raw_sets,
+            apply_empty_fallback=apply_empty_fallback,
+            apply_ordinal_hull=apply_ordinal_hull,
+        )
         inf_seconds = time.perf_counter() - inf_start
-        final_sets = raw_sets
-        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
-        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
         extra_meta["cluster_assignments"] = [
             int(v.item()) for v in wrapper.cluster_assignments
         ]
         extra_meta["q_hats"] = [float(v.item()) for v in wrapper.q_hats]
     else:
-        raise ValueError(f"Unsupported method: {method}")
+        raise ValueError(f"Unsupported base_method: {base_method}")
 
     return {
-        "raw_sets": raw_sets,
-        "final_sets": final_sets,
-        "fallback_activated": fallback_act,
-        "hull_activated": hull_act,
+        "raw_sets": post["raw"],
+        "final_sets": post["final"],
+        "fallback_activated": post["fallback_activated"],
+        "hull_activated": post["hull_activated"],
         "calibration_seconds": cal_seconds,
         "inference_seconds": inf_seconds,
         "meta": extra_meta,
@@ -566,6 +642,26 @@ def _update_readme_with_summary(
     readme_path.write_text(content, encoding="utf-8")
 
 
+def load_step1a_config(config_path: Path | None) -> dict[str, Any]:
+    """Load Step 1-A YAML config or build defaults when omitted."""
+    if config_path is None:
+        return {
+            "datasets": ["retinamnist", "utkface"],
+            "seeds": [0, 1, 2, 3, 4],
+            "alphas": [0.05, 0.10, 0.15, 0.20],
+            "defaults": {
+                "apply_empty_fallback": False,
+                "apply_ordinal_hull": False,
+                "aps_randomized": True,
+                "aps_disallow_zero_sets": False,
+            },
+            "methods": {k: dict(v) for k, v in DEFAULT_METHOD_SPECS.items()},
+        }
+    raw = cast(dict[str, Any], OmegaConf.to_container(OmegaConf.load(config_path), resolve=True))
+    section = cast(dict[str, Any], raw.get("step1a", raw))
+    return section
+
+
 def run_calibrate_suite(
     *,
     output_root: Path,
@@ -573,9 +669,13 @@ def run_calibrate_suite(
     seeds: list[int],
     alphas: list[float],
     methods: list[str],
+    method_specs: dict[str, dict[str, Any]] | None = None,
+    defaults: dict[str, Any] | None = None,
     update_readme: bool = True,
 ) -> None:
-    """Evaluate all methods and miscoverage levels from cached logits."""
+    """Evaluate all configured methods and miscoverage levels from cached logits."""
+    resolved_specs = method_specs or {k: dict(v) for k, v in DEFAULT_METHOD_SPECS.items()}
+    resolved_defaults = defaults or {}
     pred_dir = output_root / "predictions"
     metric_dir = output_root / "metrics"
     summary_dir = output_root / "summary"
@@ -608,8 +708,13 @@ def run_calibrate_suite(
 
             for alpha in alphas:
                 for method in methods:
+                    spec = resolved_specs.get(
+                        method,
+                        DEFAULT_METHOD_SPECS.get(method, {"base_method": method}),
+                    )
                     res = _run_method_on_cached_probs(
-                        method=method,
+                        method_spec=spec,
+                        defaults=resolved_defaults,
                         val_probs=val_probs,
                         val_y=val_y,
                         cal_probs=cal_probs,
@@ -779,15 +884,28 @@ def _parse_args() -> argparse.Namespace:
     p_ext.add_argument("--device", default="auto")
 
     p_cal = sub.add_parser("calibrate", help="Run all baselines and alphas on cached logits")
+    p_cal.add_argument("--config", type=Path, default=None)
     p_cal.add_argument(
         "--output-root",
         type=Path,
-        default=Path(os.environ.get("STEP1A_OUTPUT_ROOT", "./outputs/step1a")),
+        default=None,
     )
-    p_cal.add_argument("--datasets", nargs="+", default=["retinamnist", "utkface"])
-    p_cal.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
-    p_cal.add_argument("--alphas", nargs="+", type=float, default=[0.05, 0.10, 0.15, 0.20])
-    p_cal.add_argument("--methods", nargs="+", default=list(ALL_METHODS))
+    p_cal.add_argument("--datasets", nargs="+", default=None)
+    p_cal.add_argument("--seeds", nargs="+", type=int, default=None)
+    p_cal.add_argument("--alphas", nargs="+", type=float, default=None)
+    p_cal.add_argument("--methods", nargs="+", default=None)
+    p_cal.add_argument(
+        "--apply-empty-fallback",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override per-method config for empty-set full-space fallback.",
+    )
+    p_cal.add_argument(
+        "--apply-ordinal-hull",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Override per-method config for add-only ordinal hull closure.",
+    )
     p_cal.add_argument("--no-update-readme", action="store_true")
 
     return parser.parse_args()
@@ -808,12 +926,48 @@ def main() -> None:
             device_arg=str(args.device),
         )
     elif args.command == "calibrate":
+        cfg = load_step1a_config(args.config)
+        output_root = Path(
+            args.output_root
+            or os.environ.get("STEP1A_OUTPUT_ROOT")
+            or cfg.get("output_root", "./outputs/step1a")
+        )
+        defaults = dict(cast(dict[str, Any], cfg.get("defaults", {})))
+        raw_methods = cast(dict[str, dict[str, Any]], cfg.get("methods", {}))
+        method_specs = {k: dict(v) for k, v in raw_methods.items()}
+        for spec in method_specs.values():
+            if args.apply_empty_fallback is not None:
+                spec["apply_empty_fallback"] = bool(args.apply_empty_fallback)
+            if args.apply_ordinal_hull is not None:
+                spec["apply_ordinal_hull"] = bool(args.apply_ordinal_hull)
+        methods = (
+            [str(m) for m in args.methods]
+            if args.methods is not None
+            else list(method_specs.keys())
+        )
+        datasets = (
+            [str(d) for d in args.datasets]
+            if args.datasets is not None
+            else [str(d) for d in cfg.get("datasets", ["retinamnist", "utkface"])]
+        )
+        seeds = (
+            [int(s) for s in args.seeds]
+            if args.seeds is not None
+            else [int(s) for s in cfg.get("seeds", [0, 1, 2, 3, 4])]
+        )
+        alphas = (
+            [float(a) for a in args.alphas]
+            if args.alphas is not None
+            else [float(a) for a in cfg.get("alphas", [0.05, 0.10, 0.15, 0.20])]
+        )
         run_calibrate_suite(
-            output_root=Path(args.output_root),
-            datasets=[str(d) for d in args.datasets],
-            seeds=[int(s) for s in args.seeds],
-            alphas=[float(a) for a in args.alphas],
-            methods=[str(m) for m in args.methods],
+            output_root=output_root,
+            datasets=datasets,
+            seeds=seeds,
+            alphas=alphas,
+            methods=methods,
+            method_specs=method_specs,
+            defaults=defaults,
             update_readme=not bool(args.no_update_readme),
         )
 
