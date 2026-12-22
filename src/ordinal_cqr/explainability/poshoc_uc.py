@@ -940,9 +940,8 @@ class ClsCPWrapper(L.LightningModule):
     def test_step(
         self, batch: tuple[torch.Tensor, ...], batch_idx: int
     ) -> dict[str, torch.Tensor]:
-        y = batch[1]
         out = self.predict_step(batch, batch_idx)
-        self.test_uq_metrics.update(out["prediction_set"], y)
+        self.test_uq_metrics.update(out["prediction_set"], out["target"])
         return out
 
     def on_test_epoch_end(self) -> None:
