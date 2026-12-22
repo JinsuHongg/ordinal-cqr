@@ -1,64 +1,92 @@
 step1a:
-  output_root: /scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a
-  datasets:
-    - retinamnist
-    - utkface
+  output_root: ${oc.env:STEP1A_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a}
   seeds: [0, 1, 2, 3, 4]
   alphas: [0.05, 0.10, 0.15, 0.20]
 
-  defaults:
-    apply_empty_fallback: false
-    apply_ordinal_hull: false
-    aps_randomized: true
-    aps_disallow_zero_sets: false
-    raps_k_reg_grid: [1, 2, 3]
-    raps_lam_grid: [0.0, 0.001, 0.01, 0.05, 0.1, 0.2]
-    clustered_num_clusters: 2
-    clustered_score_type: aps
-    clustered_min_samples: 4
+  datasets:
+    retinamnist:
+      num_classes: 5
+      image_size: 28
+      norm_mean: [0.5]
+      norm_std: [0.5]
+      data_dir: ${oc.env:DATA_BASE,/scratch/users/jhong36/data}/retinamnist
+      manifest_path: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/data/manifests/conference_v0_3/retinamnist/manifest.jsonl
+      checkpoint_pattern: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/outputs/conference_v0_3/retinamnist/lac/seed_{seed}/checkpoint.pt
+    utkface:
+      num_classes: 5
+      image_size: 128
+      norm_mean: [0.485, 0.456, 0.406]
+      norm_std: [0.229, 0.224, 0.225]
+      data_dir: ${oc.env:DATA_BASE,/scratch/users/jhong36/data}/utkface/extracted/UTKFace
+      manifest_path: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/data/manifests/conference_v0_3/utkface/manifest.jsonl
+      checkpoint_pattern: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/outputs/conference_v0_3/utkface/lac/seed_{seed}/checkpoint.pt
 
-  methods:
-    lac:
-      base_method: lac
+  extract:
+    architecture: resnet18
+    batch_size: 128
+    num_workers: 4
+    device: auto
+
+  calibrate:
+    rng_seed_multiplier: 1009
+    rng_alpha_scale: 1000
+    update_readme: true
+    readme_highlight_alpha: 0.10
+
+    defaults:
       apply_empty_fallback: false
       apply_ordinal_hull: false
-    m_lac:
-      base_method: m_lac
-      apply_empty_fallback: false
-      apply_ordinal_hull: false
-    m_lac_hull:
-      base_method: m_lac
-      apply_empty_fallback: true
-      apply_ordinal_hull: true
-    aps:
-      base_method: aps
-      apply_empty_fallback: false
-      apply_ordinal_hull: false
-    m_aps:
-      base_method: m_aps
-      apply_empty_fallback: false
-      apply_ordinal_hull: false
-    m_aps_hull:
-      base_method: m_aps
-      apply_empty_fallback: true
-      apply_ordinal_hull: true
-    oaps:
-      base_method: oaps
-      apply_empty_fallback: false
-      apply_ordinal_hull: false
-    m_oaps:
-      base_method: m_oaps
-      apply_empty_fallback: false
-      apply_ordinal_hull: false
-    m_oaps_hull:
-      base_method: m_oaps
-      apply_empty_fallback: false
-      apply_ordinal_hull: true
-    raps:
-      base_method: raps
-      apply_empty_fallback: false
-      apply_ordinal_hull: false
-    clustered:
-      base_method: clustered
-      apply_empty_fallback: false
-      apply_ordinal_hull: false
+      aps_randomized: true
+      aps_disallow_zero_sets: false
+      raps_k_reg_grid: [1, 2, 3]
+      raps_lam_grid: [0.0, 0.001, 0.01, 0.05, 0.1, 0.2]
+      clustered_num_clusters: 2
+      clustered_score_type: aps
+      clustered_min_samples: 4
+      clustered_split_ratio: 0.3
+
+    methods:
+      lac:
+        base_method: lac
+        apply_empty_fallback: false
+        apply_ordinal_hull: false
+      m_lac:
+        base_method: m_lac
+        apply_empty_fallback: false
+        apply_ordinal_hull: false
+      m_lac_hull:
+        base_method: m_lac
+        apply_empty_fallback: true
+        apply_ordinal_hull: true
+      aps:
+        base_method: aps
+        apply_empty_fallback: false
+        apply_ordinal_hull: false
+      m_aps:
+        base_method: m_aps
+        apply_empty_fallback: false
+        apply_ordinal_hull: false
+      m_aps_hull:
+        base_method: m_aps
+        apply_empty_fallback: true
+        apply_ordinal_hull: true
+      oaps:
+        base_method: oaps
+        apply_empty_fallback: false
+        apply_ordinal_hull: false
+      m_oaps:
+        base_method: m_oaps
+        apply_empty_fallback: false
+        apply_ordinal_hull: false
+      m_oaps_hull:
+        base_method: m_oaps
+        apply_empty_fallback: false
+        apply_ordinal_hull: true
+      raps:
+        base_method: raps
+        apply_empty_fallback: false
+        apply_ordinal_hull: false
+      clustered:
+        base_method: clustered
+        apply_empty_fallback: false
+        apply_ordinal_hull: false

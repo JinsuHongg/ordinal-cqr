@@ -9,6 +9,7 @@ import json
 import os
 import time
 from collections import defaultdict
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, cast
@@ -78,17 +79,23 @@ class _ManifestImageDataset(Dataset[tuple[torch.Tensor, int, float, str]]):
         records: list[dict[str, Any]],
         dataset_name: str,
         data_dir: Path,
+        *,
+        image_size: int = 128,
+        norm_mean: Sequence[float] | None = None,
+        norm_std: Sequence[float] | None = None,
     ) -> None:
         self.records = records
         self.dataset_name = dataset_name
         self.data_dir = data_dir
         if dataset_name == "retinamnist":
+            mean_vals = list(norm_mean) if norm_mean is not None else [0.5]
+            std_vals = list(norm_std) if norm_std is not None else [0.5]
             info = cast(dict[str, Any], INFO["retinamnist"])
             data_cls: Any = getattr(medmnist, str(info["python_class"]))
             norm = transforms.Compose(  # pyright: ignore[reportUnknownMemberType]
                 [
                     transforms.ToTensor(),  # pyright: ignore[reportUnknownMemberType]
-                    transforms.Normalize(mean=[0.5], std=[0.5]),  # pyright: ignore[reportUnknownMemberType]
+                    transforms.Normalize(mean=mean_vals, std=std_vals),  # pyright: ignore[reportUnknownMemberType]
                 ]
             )
             self._splits: dict[str, Any] = {
@@ -98,14 +105,18 @@ class _ManifestImageDataset(Dataset[tuple[torch.Tensor, int, float, str]]):
             self._transform = norm
             self._utk_root = data_dir
         elif dataset_name == "utkface":
+            mean_vals = (
+                list(norm_mean) if norm_mean is not None else [0.485, 0.456, 0.406]
+            )
+            std_vals = (
+                list(norm_std) if norm_std is not None else [0.229, 0.224, 0.225]
+            )
             self._splits = {}
             self._transform = transforms.Compose(  # pyright: ignore[reportUnknownMemberType]
                 [
-                    transforms.Resize((128, 128)),  # pyright: ignore[reportUnknownMemberType]
+                    transforms.Resize((image_size, image_size)),  # pyright: ignore[reportUnknownMemberType]
                     transforms.ToTensor(),  # pyright: ignore[reportUnknownMemberType]
-                    transforms.Normalize(  # pyright: ignore[reportUnknownMemberType]
-                        mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
-                    ),
+                    transforms.Normalize(mean=mean_vals, std=std_vals),  # pyright: ignore[reportUnknownMemberType]
                 ]
             )
             nested = data_dir / "extracted" / "UTKFace"
@@ -173,8 +184,19 @@ def _forward_split(
     batch_size: int,
     num_workers: int,
     device: torch.device,
+    *,
+    image_size: int = 128,
+    norm_mean: Sequence[float] | None = None,
+    norm_std: Sequence[float] | None = None,
 ) -> dict[str, Any]:
-    ds = _ManifestImageDataset(records, dataset_name, data_dir)
+    ds = _ManifestImageDataset(
+        records,
+        dataset_name,
+        data_dir,
+        image_size=image_size,
+        norm_mean=norm_mean,
+        norm_std=norm_std,
+    )
     loader = DataLoader(
         ds,
         batch_size=batch_size,
@@ -201,6 +223,20 @@ def _forward_split(
     }
 
 
+def _build_classifier_backbone(architecture: str, num_classes: int) -> torch.nn.Module:
+    if architecture == "resnet18":
+        return cast(
+            torch.nn.Module,
+            models.resnet18(weights=None, num_classes=num_classes),  # pyright: ignore[reportUnknownMemberType]
+        )
+    if architecture == "resnet34":
+        return cast(
+            torch.nn.Module,
+            models.resnet34(weights=None, num_classes=num_classes),  # pyright: ignore[reportUnknownMemberType]
+        )
+    raise ValueError(f"Unsupported extract architecture: {architecture}")
+
+
 def extract_logits_cache(
     *,
     dataset_name: str,
@@ -212,6 +248,12 @@ def extract_logits_cache(
     batch_size: int,
     num_workers: int,
     device_arg: str,
+    num_classes: int = 5,
+    image_size: int = 128,
+    norm_mean: Sequence[float] | None = None,
+    norm_std: Sequence[float] | None = None,
+    architecture: str = "resnet18",
+    config_sha256: str | None = None,
 ) -> Path:
     """Run one forward pass over val/cal/test splits and cache logits on disk."""
     start = time.perf_counter()
@@ -221,7 +263,7 @@ def extract_logits_cache(
         dict[str, Any],
         cast(Any, torch).load(checkpoint_path, map_location="cpu", weights_only=False),
     )
-    model = models.resnet18(weights=None, num_classes=5)  # pyright: ignore[reportUnknownMemberType]
+    model = _build_classifier_backbone(architecture, num_classes)
     model.load_state_dict(cast(dict[str, torch.Tensor], ckpt["model"]), strict=True)
     model.to(device)
     model.eval()
@@ -229,7 +271,9 @@ def extract_logits_cache(
     payload: dict[str, Any] = {
         "dataset": dataset_name,
         "seed": seed,
-        "num_classes": 5,
+        "num_classes": num_classes,
+        "architecture": architecture,
+        "config_sha256": config_sha256,
         "manifest_path": str(manifest_path),
         "manifest_sha256": _sha256_file(manifest_path),
         "checkpoint_path": str(checkpoint_path),
@@ -249,6 +293,9 @@ def extract_logits_cache(
             batch_size,
             num_workers,
             device,
+            image_size=image_size,
+            norm_mean=norm_mean,
+            norm_std=norm_std,
         )
         for subkey, value in split_data.items():
             payload[f"{key_prefix}_{subkey}"] = value
@@ -278,6 +325,7 @@ def _run_method_on_cached_probs(
     *,
     method_spec: dict[str, Any],
     defaults: dict[str, Any],
+    calibrate_cfg: dict[str, Any],
     val_probs: torch.Tensor,
     val_y: torch.Tensor,
     cal_probs: torch.Tensor,
@@ -299,11 +347,15 @@ def _run_method_on_cached_probs(
     )
     aps_randomized = bool(defaults.get("aps_randomized", True))
     aps_disallow_zero_sets = bool(defaults.get("aps_disallow_zero_sets", False))
+    rng_mult = int(calibrate_cfg.get("rng_seed_multiplier", 1009))
+    rng_alpha_scale = int(calibrate_cfg.get("rng_alpha_scale", 1000))
+    rng_seed = seed * rng_mult + round(alpha * rng_alpha_scale)
 
-    gen = torch.Generator().manual_seed(seed * 1009 + round(alpha * 1000))
+    gen = torch.Generator().manual_seed(rng_seed)
     cal_start = time.perf_counter()
     extra_meta: dict[str, Any] = {
         "base_method": base_method,
+        "rng_seed": rng_seed,
         "postprocessing": {
             "apply_empty_fallback": apply_empty_fallback,
             "apply_ordinal_hull": apply_ordinal_hull,
@@ -464,6 +516,7 @@ def _run_method_on_cached_probs(
             num_clusters=int(defaults.get("clustered_num_clusters", 2)),
             score_type="lac" if score_type == "lac" else "aps",
             min_cluster_samples=int(defaults.get("clustered_min_samples", 4)),
+            cluster_split_ratio=float(defaults.get("clustered_split_ratio", 0.3)),
             randomized=aps_randomized,
             seed=seed,
         )
@@ -589,14 +642,17 @@ def _update_readme_with_summary(
     seeds: list[int],
     alphas: list[float],
     methods: list[str],
+    highlight_alpha: float = 0.10,
 ) -> None:
     readme_path = output_root / "README.md"
-    alpha_01_rows = [r for r in summary_rows if abs(float(r["alpha"]) - 0.10) < 1e-6]
+    alpha_rows = [
+        r for r in summary_rows if abs(float(r["alpha"]) - highlight_alpha) < 1e-6
+    ]
     table_lines = [
         "| Dataset | Method | Marginal (%) | Macro (%) | Worst-Class (%) | Mean Size | Frag. (%) | Hull Rate (%) | Hull Infl. |",
         "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
-    for r in alpha_01_rows:
+    for r in alpha_rows:
         table_lines.append(
             "| {dataset} | {method} | {marg:.1f}±{marg_std:.1f} | {mac:.1f}±{mac_std:.1f} | "
             "{worst:.1f}±{worst_std:.1f} | {size:.2f}±{size_std:.2f} | {frag:.1f} | {hull:.1f} | {infl:.3f} |".format(
@@ -626,7 +682,7 @@ def _update_readme_with_summary(
             f"- **Alphas**: `{alphas}`",
             f"- **Methods ({len(methods)})**: `{', '.join(methods)}`",
             "",
-            "## Summary at `alpha = 0.10`",
+            f"## Summary at `alpha = {highlight_alpha:.2f}`",
             "",
             *table_lines,
             "",
@@ -635,30 +691,63 @@ def _update_readme_with_summary(
             "- `cache/`: `{dataset}_seed{s}_logits.pt`",
             "- `predictions/`: `{dataset}_{method}_alpha{a}_seed{s}_predictions.jsonl`",
             "- `metrics/`: `{dataset}_{method}_alpha{a}_seed{s}_metrics.json`",
-            "- `summary/`: `step1a_run_results.csv`, `step1a_summary.csv`, `step1a_per_class_ci.csv`, `step1a_set_size_dist.csv`",
+            "- `summary/`: `step1a_run_results.csv`, `step1a_summary.csv`, `step1a_per_class_ci.csv`, `step1a_set_size_dist.csv`, `step1a_provenance.json`",
             "",
         ]
     )
     readme_path.write_text(content, encoding="utf-8")
 
 
+def _config_sha256(cfg: dict[str, Any]) -> str:
+    canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def load_step1a_config(config_path: Path | None) -> dict[str, Any]:
     """Load Step 1-A YAML config or build defaults when omitted."""
     if config_path is None:
-        return {
-            "datasets": ["retinamnist", "utkface"],
+        section: dict[str, Any] = {
+            "output_root": os.environ.get("STEP1A_OUTPUT_ROOT", "./outputs/step1a"),
             "seeds": [0, 1, 2, 3, 4],
             "alphas": [0.05, 0.10, 0.15, 0.20],
-            "defaults": {
-                "apply_empty_fallback": False,
-                "apply_ordinal_hull": False,
-                "aps_randomized": True,
-                "aps_disallow_zero_sets": False,
+            "datasets": {
+                "retinamnist": {"num_classes": 5, "image_size": 28},
+                "utkface": {"num_classes": 5, "image_size": 128},
             },
-            "methods": {k: dict(v) for k, v in DEFAULT_METHOD_SPECS.items()},
+            "extract": {
+                "architecture": "resnet18",
+                "batch_size": 128,
+                "num_workers": 4,
+                "device": "auto",
+            },
+            "calibrate": {
+                "rng_seed_multiplier": 1009,
+                "rng_alpha_scale": 1000,
+                "update_readme": True,
+                "readme_highlight_alpha": 0.10,
+                "defaults": {
+                    "apply_empty_fallback": False,
+                    "apply_ordinal_hull": False,
+                    "aps_randomized": True,
+                    "aps_disallow_zero_sets": False,
+                },
+                "methods": {k: dict(v) for k, v in DEFAULT_METHOD_SPECS.items()},
+            },
         }
-    raw = cast(dict[str, Any], OmegaConf.to_container(OmegaConf.load(config_path), resolve=True))
-    section = cast(dict[str, Any], raw.get("step1a", raw))
+        section["config_sha256"] = _config_sha256(section)
+        return section
+
+    raw = cast(
+        dict[str, Any],
+        OmegaConf.to_container(OmegaConf.load(config_path), resolve=True),
+    )
+    section = dict(cast(dict[str, Any], raw.get("step1a", raw)))
+    if "calibrate" not in section:
+        section["calibrate"] = {
+            "defaults": dict(cast(dict[str, Any], section.get("defaults", {}))),
+            "methods": dict(cast(dict[str, Any], section.get("methods", {}))),
+        }
+    section["config_sha256"] = _config_sha256(section)
     return section
 
 
@@ -671,11 +760,15 @@ def run_calibrate_suite(
     methods: list[str],
     method_specs: dict[str, dict[str, Any]] | None = None,
     defaults: dict[str, Any] | None = None,
+    calibrate_cfg: dict[str, Any] | None = None,
+    config_sha256: str | None = None,
     update_readme: bool = True,
 ) -> None:
     """Evaluate all configured methods and miscoverage levels from cached logits."""
     resolved_specs = method_specs or {k: dict(v) for k, v in DEFAULT_METHOD_SPECS.items()}
     resolved_defaults = defaults or {}
+    resolved_cal_cfg = calibrate_cfg or {}
+    highlight_alpha = float(resolved_cal_cfg.get("readme_highlight_alpha", 0.10))
     pred_dir = output_root / "predictions"
     metric_dir = output_root / "metrics"
     summary_dir = output_root / "summary"
@@ -684,6 +777,7 @@ def run_calibrate_suite(
     summary_dir.mkdir(parents=True, exist_ok=True)
 
     run_rows: list[dict[str, Any]] = []
+    cache_provenance: list[dict[str, Any]] = []
     per_class_acc: dict[tuple[str, str, float, int], list[dict[str, Any]]] = defaultdict(list)
     size_dist_acc: dict[tuple[str, str, float], list[dict[str, float]]] = defaultdict(list)
 
@@ -705,6 +799,16 @@ def run_calibrate_suite(
             test_y = cast(torch.Tensor, cached["test_y"]).long()
             test_z = cast(torch.Tensor, cached["test_z"]).float()
             sample_ids = cast(list[str], cached["test_sample_ids"])
+            cache_provenance.append(
+                {
+                    "dataset": dataset_name,
+                    "seed": seed,
+                    "cache_path": str(cache_path),
+                    "manifest_sha256": cached.get("manifest_sha256"),
+                    "checkpoint_path": cached.get("checkpoint_path"),
+                    "checkpoint_epoch": cached.get("checkpoint_epoch"),
+                }
+            )
 
             for alpha in alphas:
                 for method in methods:
@@ -715,6 +819,7 @@ def run_calibrate_suite(
                     res = _run_method_on_cached_probs(
                         method_spec=spec,
                         defaults=resolved_defaults,
+                        calibrate_cfg=resolved_cal_cfg,
                         val_probs=val_probs,
                         val_y=val_y,
                         cal_probs=cal_probs,
@@ -748,6 +853,12 @@ def run_calibrate_suite(
                         "inference_seconds": float(res["inference_seconds"]),
                     }
                     eval_out["method_meta"] = res["meta"]
+                    eval_out["provenance"] = {
+                        "config_sha256": config_sha256,
+                        "manifest_sha256": cached.get("manifest_sha256"),
+                        "checkpoint_path": cached.get("checkpoint_path"),
+                        "checkpoint_epoch": cached.get("checkpoint_epoch"),
+                    }
                     metric_path = (
                         metric_dir
                         / f"{dataset_name}_{method}_alpha{alpha:.2f}_seed{seed}_metrics.json"
@@ -859,8 +970,31 @@ def run_calibrate_suite(
         size_rows.append(row_out)
     _write_csv(summary_dir / "step1a_set_size_dist.csv", size_rows)
 
+    provenance_payload = {
+        "created_at_utc": datetime.now(UTC).isoformat(),
+        "config_sha256": config_sha256,
+        "datasets": datasets,
+        "seeds": seeds,
+        "alphas": alphas,
+        "methods": methods,
+        "defaults": resolved_defaults,
+        "method_specs": {m: resolved_specs.get(m, {}) for m in methods},
+        "caches": cache_provenance,
+    }
+    (summary_dir / "step1a_provenance.json").write_text(
+        json.dumps(provenance_payload, indent=2), encoding="utf-8"
+    )
+
     if update_readme:
-        _update_readme_with_summary(output_root, summary_rows, datasets, seeds, alphas, methods)
+        _update_readme_with_summary(
+            output_root,
+            summary_rows,
+            datasets,
+            seeds,
+            alphas,
+            methods,
+            highlight_alpha=highlight_alpha,
+        )
     logger.info(f"Step 1-A calibration summary written to {summary_dir}")
 
 
@@ -869,19 +1003,16 @@ def _parse_args() -> argparse.Namespace:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_ext = sub.add_parser("extract", help="Cache val/cal/test logits for one dataset/seed")
+    p_ext.add_argument("--config", type=Path, default=None)
     p_ext.add_argument("--dataset", required=True, choices=("retinamnist", "utkface"))
     p_ext.add_argument("--seed", type=int, required=True)
-    p_ext.add_argument("--data-dir", type=Path, required=True)
-    p_ext.add_argument("--manifest-path", type=Path, required=True)
-    p_ext.add_argument("--checkpoint-path", type=Path, required=True)
-    p_ext.add_argument(
-        "--output-root",
-        type=Path,
-        default=Path(os.environ.get("STEP1A_OUTPUT_ROOT", "./outputs/step1a")),
-    )
-    p_ext.add_argument("--batch-size", type=int, default=128)
-    p_ext.add_argument("--num-workers", type=int, default=4)
-    p_ext.add_argument("--device", default="auto")
+    p_ext.add_argument("--data-dir", type=Path, default=None)
+    p_ext.add_argument("--manifest-path", type=Path, default=None)
+    p_ext.add_argument("--checkpoint-path", type=Path, default=None)
+    p_ext.add_argument("--output-root", type=Path, default=None)
+    p_ext.add_argument("--batch-size", type=int, default=None)
+    p_ext.add_argument("--num-workers", type=int, default=None)
+    p_ext.add_argument("--device", default=None)
 
     p_cal = sub.add_parser("calibrate", help="Run all baselines and alphas on cached logits")
     p_cal.add_argument("--config", type=Path, default=None)
@@ -914,26 +1045,56 @@ def _parse_args() -> argparse.Namespace:
 def main() -> None:
     args = _parse_args()
     if args.command == "extract":
-        extract_logits_cache(
-            dataset_name=str(args.dataset),
-            seed=int(args.seed),
-            data_dir=Path(args.data_dir),
-            manifest_path=Path(args.manifest_path),
-            checkpoint_path=Path(args.checkpoint_path),
-            output_root=Path(args.output_root),
-            batch_size=int(args.batch_size),
-            num_workers=int(args.num_workers),
-            device_arg=str(args.device),
-        )
-    elif args.command == "calibrate":
         cfg = load_step1a_config(args.config)
+        ds_name = str(args.dataset)
+        seed = int(args.seed)
+        datasets_cfg = cast(dict[str, dict[str, Any]], cfg.get("datasets", {}))
+        ds_cfg = datasets_cfg.get(ds_name, {})
+        extract_cfg = cast(dict[str, Any], cfg.get("extract", {}))
+
+        data_dir_raw = args.data_dir or ds_cfg.get("data_dir")
+        manifest_raw = args.manifest_path or ds_cfg.get("manifest_path")
+        ckpt_raw = args.checkpoint_path or (
+            str(ds_cfg["checkpoint_pattern"]).format(seed=seed)
+            if "checkpoint_pattern" in ds_cfg
+            else None
+        )
+        if data_dir_raw is None or manifest_raw is None or ckpt_raw is None:
+            raise ValueError(
+                "data_dir, manifest_path, and checkpoint_path must be supplied via --config or CLI."
+            )
         output_root = Path(
             args.output_root
             or os.environ.get("STEP1A_OUTPUT_ROOT")
             or cfg.get("output_root", "./outputs/step1a")
         )
-        defaults = dict(cast(dict[str, Any], cfg.get("defaults", {})))
-        raw_methods = cast(dict[str, dict[str, Any]], cfg.get("methods", {}))
+        extract_logits_cache(
+            dataset_name=ds_name,
+            seed=seed,
+            data_dir=Path(data_dir_raw),
+            manifest_path=Path(manifest_raw),
+            checkpoint_path=Path(ckpt_raw),
+            output_root=output_root,
+            batch_size=int(args.batch_size or extract_cfg.get("batch_size", 128)),
+            num_workers=int(args.num_workers or extract_cfg.get("num_workers", 4)),
+            device_arg=str(args.device or extract_cfg.get("device", "auto")),
+            num_classes=int(ds_cfg.get("num_classes", 5)),
+            image_size=int(ds_cfg.get("image_size", 128)),
+            norm_mean=cast(Sequence[float] | None, ds_cfg.get("norm_mean")),
+            norm_std=cast(Sequence[float] | None, ds_cfg.get("norm_std")),
+            architecture=str(extract_cfg.get("architecture", "resnet18")),
+            config_sha256=str(cfg.get("config_sha256", "")),
+        )
+    elif args.command == "calibrate":
+        cfg = load_step1a_config(args.config)
+        cal_cfg = cast(dict[str, Any], cfg.get("calibrate", {}))
+        output_root = Path(
+            args.output_root
+            or os.environ.get("STEP1A_OUTPUT_ROOT")
+            or cfg.get("output_root", "./outputs/step1a")
+        )
+        defaults = dict(cast(dict[str, Any], cal_cfg.get("defaults", {})))
+        raw_methods = cast(dict[str, dict[str, Any]], cal_cfg.get("methods", {}))
         method_specs = {k: dict(v) for k, v in raw_methods.items()}
         for spec in method_specs.values():
             if args.apply_empty_fallback is not None:
@@ -945,10 +1106,16 @@ def main() -> None:
             if args.methods is not None
             else list(method_specs.keys())
         )
+        datasets_obj = cfg.get("datasets", ["retinamnist", "utkface"])
+        default_datasets = (
+            list(cast(dict[str, Any], datasets_obj).keys())
+            if isinstance(datasets_obj, dict)
+            else [str(d) for d in datasets_obj]
+        )
         datasets = (
             [str(d) for d in args.datasets]
             if args.datasets is not None
-            else [str(d) for d in cfg.get("datasets", ["retinamnist", "utkface"])]
+            else default_datasets
         )
         seeds = (
             [int(s) for s in args.seeds]
@@ -960,6 +1127,11 @@ def main() -> None:
             if args.alphas is not None
             else [float(a) for a in cfg.get("alphas", [0.05, 0.10, 0.15, 0.20])]
         )
+        update_readme = (
+            False
+            if args.no_update_readme
+            else bool(cal_cfg.get("update_readme", True))
+        )
         run_calibrate_suite(
             output_root=output_root,
             datasets=datasets,
@@ -968,7 +1140,9 @@ def main() -> None:
             methods=methods,
             method_specs=method_specs,
             defaults=defaults,
-            update_readme=not bool(args.no_update_readme),
+            calibrate_cfg=cal_cfg,
+            config_sha256=str(cfg.get("config_sha256", "")),
+            update_readme=update_readme,
         )
 
 

@@ -233,7 +233,10 @@ def test_step1a_calibrate_suite_end_to_end(tmp_path: Path) -> None:
 
     cfg_path = Path(__file__).parents[1] / "configs/cls/CLS_step1a_eval.yaml"
     cfg = STEP1A.load_step1a_config(cfg_path)
-    method_specs = cast(dict[str, dict[str, Any]], cfg["methods"])
+    cal_cfg = cast(dict[str, Any], cfg["calibrate"])
+    method_specs = cast(dict[str, dict[str, Any]], cal_cfg["methods"])
+    assert cfg["extract"]["architecture"] == "resnet18"
+    assert cfg["datasets"]["utkface"]["image_size"] == 128
     assert method_specs["m_lac_hull"]["apply_empty_fallback"] is True
     assert method_specs["m_lac_hull"]["apply_ordinal_hull"] is True
     assert method_specs["m_oaps_hull"]["apply_empty_fallback"] is False
@@ -246,12 +249,15 @@ def test_step1a_calibrate_suite_end_to_end(tmp_path: Path) -> None:
         alphas=[0.10],
         methods=list(method_specs.keys()),
         method_specs=method_specs,
-        defaults=cast(dict[str, Any], cfg["defaults"]),
+        defaults=cast(dict[str, Any], cal_cfg["defaults"]),
+        calibrate_cfg=cal_cfg,
+        config_sha256=str(cfg["config_sha256"]),
         update_readme=True,
     )
     assert (tmp_path / "summary" / "step1a_summary.csv").is_file()
     assert (tmp_path / "summary" / "step1a_per_class_ci.csv").is_file()
     assert (tmp_path / "summary" / "step1a_set_size_dist.csv").is_file()
+    assert (tmp_path / "summary" / "step1a_provenance.json").is_file()
     assert (tmp_path / "README.md").is_file()
     meta = json.loads(
         (tmp_path / "metrics" / "retinamnist_m_lac_hull_alpha0.10_seed0_metrics.json").read_text()
@@ -260,3 +266,4 @@ def test_step1a_calibrate_suite_end_to_end(tmp_path: Path) -> None:
         "apply_empty_fallback": True,
         "apply_ordinal_hull": True,
     }
+    assert meta["provenance"]["config_sha256"] == cfg["config_sha256"]
