@@ -2,11 +2,30 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import defaultdict
 from itertools import pairwise
 from pathlib import Path
 from statistics import median
 from typing import Any, cast
+
+_WILSON_Z_95 = 1.959963984540054
+
+
+def wilson_confidence_interval(
+    successes: int, total: int, z: float = _WILSON_Z_95
+) -> tuple[float, float]:
+    """Return the two-sided Wilson score confidence interval for a binomial proportion."""
+    if total <= 0:
+        return 0.0, 0.0
+    p_hat = successes / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p_hat + z2 / (2.0 * total)) / denom
+    half_width = (
+        z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * total)) / total)
+    ) / denom
+    return max(0.0, center - half_width), min(1.0, center + half_width)
 
 REQUIRED = {
     "sample_id",
@@ -123,18 +142,42 @@ def evaluate(rows: list[dict[str, Any]], k: int, alpha: float, ocqr: bool = Fals
         "classes_below_target": float(sum(v < 0 for v in gaps.values())),
         "classes_more_than_002_below_target": float(sum(v < -0.02 for v in gaps.values())),
     }
-    per_class = [
-        {
-            "class_id": int(c),
-            "count": counts[c],
-            "coverage": per_class_cov[c],
-            "coverage_gap": gaps[c],
-            "mean_set_size": sum(len(cast(list[int], r["prediction_set_final"])) for r in by_class[int(c)])
-            / counts[c],
-        }
-        for c in sorted(per_class_cov, key=int)
-    ]
-    out: dict[str, Any] = {"aggregate": aggregate, "per_class": per_class}
+    per_class: list[dict[str, Any]] = []
+    for c in sorted(per_class_cov, key=int):
+        class_rows = by_class[int(c)]
+        class_hits = sum(
+            int(r["Y_ord"]) in cast(list[int], r["prediction_set_final"])
+            for r in class_rows
+        )
+        ci_low, ci_high = wilson_confidence_interval(class_hits, counts[c])
+        per_class.append(
+            {
+                "class_id": int(c),
+                "count": counts[c],
+                "coverage": per_class_cov[c],
+                "ci95_low": ci_low,
+                "ci95_high": ci_high,
+                "coverage_gap": gaps[c],
+                "mean_set_size": sum(
+                    len(cast(list[int], r["prediction_set_final"])) for r in class_rows
+                )
+                / counts[c],
+            }
+        )
+    size_counts = {str(s): 0 for s in range(k + 1)}
+    for pred_set in final:
+        size_counts[str(len(pred_set))] += 1
+    size_rates = {
+        size: count / len(final) for size, count in size_counts.items()
+    }
+    out: dict[str, Any] = {
+        "aggregate": aggregate,
+        "per_class": per_class,
+        "set_size_distribution": {
+            "counts": size_counts,
+            "rates": size_rates,
+        },
+    }
 
     if ocqr:
         fallback = [

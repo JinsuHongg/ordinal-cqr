@@ -1,0 +1,822 @@
+"""Step 1-A cluster evaluation: forward-pass logit caching and conformal calibration."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import os
+import time
+from collections import defaultdict
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, cast
+
+import medmnist  # pyright: ignore[reportMissingTypeStubs]
+import numpy as np
+import torch
+from loguru import logger
+from medmnist import INFO  # pyright: ignore[reportMissingTypeStubs]
+from PIL import Image
+from torch.utils.data import DataLoader, Dataset
+from torchvision import models, transforms  # pyright: ignore[reportMissingTypeStubs]
+
+from ordinal_cqr.experiments.prediction_artifacts import (
+    evaluate,
+    wilson_confidence_interval,
+)
+from ordinal_cqr.explainability import (
+    apply_ordinal_postprocessing,
+    oaps_entry_scores,
+    oaps_prediction_sets,
+    randomized_aps_prediction_sets,
+    raps_prediction_sets,
+    raps_scores,
+    tune_raps_hyperparameters,
+)
+from ordinal_cqr.explainability.ordinal_baselines import ClusteredConformalWrapper
+from ordinal_cqr.explainability.poshoc_uc import (
+    _aps_scores,  # pyright: ignore[reportPrivateUsage]
+    _exact_augmented_quantile,  # pyright: ignore[reportPrivateUsage]
+)
+
+ALL_METHODS: tuple[str, ...] = (
+    "lac",
+    "m_lac",
+    "m_lac_hull",
+    "aps",
+    "m_aps",
+    "m_aps_hull",
+    "oaps",
+    "m_oaps",
+    "m_oaps_hull",
+    "raps",
+    "clustered",
+)
+MONDRIAN_HULL_METHODS: set[str] = {"m_lac_hull", "m_aps_hull", "m_oaps_hull"}
+
+
+class _ManifestImageDataset(Dataset[tuple[torch.Tensor, int, float, str]]):
+    """Dataset serving samples in exact manifest order."""
+
+    def __init__(
+        self,
+        records: list[dict[str, Any]],
+        dataset_name: str,
+        data_dir: Path,
+    ) -> None:
+        self.records = records
+        self.dataset_name = dataset_name
+        self.data_dir = data_dir
+        if dataset_name == "retinamnist":
+            info = cast(dict[str, Any], INFO["retinamnist"])
+            data_cls: Any = getattr(medmnist, str(info["python_class"]))
+            norm = transforms.Compose(  # pyright: ignore[reportUnknownMemberType]
+                [
+                    transforms.ToTensor(),  # pyright: ignore[reportUnknownMemberType]
+                    transforms.Normalize(mean=[0.5], std=[0.5]),  # pyright: ignore[reportUnknownMemberType]
+                ]
+            )
+            self._splits: dict[str, Any] = {
+                split: data_cls(split=split, download=False, root=str(data_dir))
+                for split in ("train", "val", "test")
+            }
+            self._transform = norm
+            self._utk_root = data_dir
+        elif dataset_name == "utkface":
+            self._splits = {}
+            self._transform = transforms.Compose(  # pyright: ignore[reportUnknownMemberType]
+                [
+                    transforms.Resize((128, 128)),  # pyright: ignore[reportUnknownMemberType]
+                    transforms.ToTensor(),  # pyright: ignore[reportUnknownMemberType]
+                    transforms.Normalize(  # pyright: ignore[reportUnknownMemberType]
+                        mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]
+                    ),
+                ]
+            )
+            nested = data_dir / "extracted" / "UTKFace"
+            self._utk_root = nested if nested.is_dir() else data_dir
+        else:
+            raise ValueError(f"Unsupported dataset: {dataset_name}")
+
+    def __len__(self) -> int:
+        return len(self.records)
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int, float, str]:
+        rec = self.records[idx]
+        y_ord = int(rec["Y_ord"])
+        z_val = float(rec["Z"])
+        sample_id = str(rec["sample_id"])
+        if self.dataset_name == "retinamnist":
+            src_split = str(rec["source_split"])
+            src_idx = int(rec["source_index"])
+            img, label = self._splits[src_split][src_idx]
+            if int(label[0]) != y_ord:
+                raise ValueError(
+                    f"Manifest mismatch for {sample_id}: expected {y_ord}, got {int(label[0])}."
+                )
+            tensor = cast(torch.Tensor, self._transform(img))
+            return tensor, y_ord, z_val, sample_id
+
+        filename = sample_id.split("utkface:", 1)[1]
+        img_path = self._utk_root / filename
+        with Image.open(img_path) as image:
+            rgb = image.convert("RGB")
+            tensor = cast(torch.Tensor, self._transform(rgb))
+        return tensor, y_ord, z_val, sample_id
+
+
+def _load_manifest_splits(manifest_path: Path) -> dict[str, list[dict[str, Any]]]:
+    splits: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    with manifest_path.open("r", encoding="utf-8") as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            row = cast(dict[str, Any], json.loads(line))
+            splits[str(row["canonical_split"])].append(row)
+    return splits
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _resolve_device(device_arg: str) -> torch.device:
+    if device_arg == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device_arg)
+
+
+def _forward_split(
+    model: torch.nn.Module,
+    records: list[dict[str, Any]],
+    dataset_name: str,
+    data_dir: Path,
+    batch_size: int,
+    num_workers: int,
+    device: torch.device,
+) -> dict[str, Any]:
+    ds = _ManifestImageDataset(records, dataset_name, data_dir)
+    loader = DataLoader(
+        ds,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=num_workers,
+        pin_memory=(device.type == "cuda"),
+    )
+    logits_list: list[torch.Tensor] = []
+    y_list: list[torch.Tensor] = []
+    z_list: list[torch.Tensor] = []
+    sample_ids: list[str] = []
+    with torch.no_grad():
+        for x, y, z, ids in loader:
+            logits = cast(torch.Tensor, model(x.to(device))).cpu()
+            logits_list.append(logits)
+            y_list.append(y.long())
+            z_list.append(z.float())
+            sample_ids.extend(list(ids))
+    return {
+        "logits": torch.cat(logits_list, dim=0),
+        "y": torch.cat(y_list, dim=0),
+        "z": torch.cat(z_list, dim=0),
+        "sample_ids": sample_ids,
+    }
+
+
+def extract_logits_cache(
+    *,
+    dataset_name: str,
+    seed: int,
+    data_dir: Path,
+    manifest_path: Path,
+    checkpoint_path: Path,
+    output_root: Path,
+    batch_size: int,
+    num_workers: int,
+    device_arg: str,
+) -> Path:
+    """Run one forward pass over val/cal/test splits and cache logits on disk."""
+    start = time.perf_counter()
+    device = _resolve_device(device_arg)
+    splits = _load_manifest_splits(manifest_path)
+    ckpt = cast(
+        dict[str, Any],
+        cast(Any, torch).load(checkpoint_path, map_location="cpu", weights_only=False),
+    )
+    model = models.resnet18(weights=None, num_classes=5)  # pyright: ignore[reportUnknownMemberType]
+    model.load_state_dict(cast(dict[str, torch.Tensor], ckpt["model"]), strict=True)
+    model.to(device)
+    model.eval()
+
+    payload: dict[str, Any] = {
+        "dataset": dataset_name,
+        "seed": seed,
+        "num_classes": 5,
+        "manifest_path": str(manifest_path),
+        "manifest_sha256": _sha256_file(manifest_path),
+        "checkpoint_path": str(checkpoint_path),
+        "checkpoint_epoch": int(ckpt.get("epoch", -1)),
+        "checkpoint_val_loss": float(ckpt.get("validation_loss", float("nan"))),
+    }
+    for split_name, key_prefix in (
+        ("validation", "val"),
+        ("calibration", "cal"),
+        ("test", "test"),
+    ):
+        split_data = _forward_split(
+            model,
+            splits[split_name],
+            dataset_name,
+            data_dir,
+            batch_size,
+            num_workers,
+            device,
+        )
+        for subkey, value in split_data.items():
+            payload[f"{key_prefix}_{subkey}"] = value
+
+    payload["extract_wall_seconds"] = time.perf_counter() - start
+    cache_dir = output_root / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    out_path = cache_dir / f"{dataset_name}_seed{seed}_logits.pt"
+    cast(Any, torch).save(payload, out_path)
+    logger.info(
+        f"Cached logits for {dataset_name} seed={seed} to {out_path} "
+        f"in {payload['extract_wall_seconds']:.2f}s"
+    )
+    return out_path
+
+
+def _classwise_quantiles(
+    scores: torch.Tensor, labels: torch.Tensor, num_classes: int, alpha: float
+) -> torch.Tensor:
+    q_hats = torch.empty(num_classes, dtype=scores.dtype, device=scores.device)
+    for k in range(num_classes):
+        q_hats[k] = _exact_augmented_quantile(scores[labels == k], alpha)
+    return q_hats
+
+
+def _run_method_on_cached_probs(
+    *,
+    method: str,
+    val_probs: torch.Tensor,
+    val_y: torch.Tensor,
+    cal_probs: torch.Tensor,
+    cal_y: torch.Tensor,
+    test_probs: torch.Tensor,
+    num_classes: int,
+    alpha: float,
+    seed: int,
+) -> dict[str, Any]:
+    """Calibrate and predict a single method on cached validation/cal/test probs."""
+    gen = torch.Generator().manual_seed(seed * 1009 + round(alpha * 1000))
+    cal_start = time.perf_counter()
+    extra_meta: dict[str, Any] = {}
+
+    if method == "lac":
+        cal_scores = 1.0 - cal_probs.gather(1, cal_y.view(-1, 1)).squeeze(1)
+        q_hat = _exact_augmented_quantile(cal_scores, alpha)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        raw_sets = test_probs >= (1.0 - q_hat)
+        inf_seconds = time.perf_counter() - inf_start
+        final_sets = raw_sets
+        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        extra_meta["q_hat"] = float(q_hat.item())
+    elif method in {"m_lac", "m_lac_hull"}:
+        cal_scores = 1.0 - cal_probs.gather(1, cal_y.view(-1, 1)).squeeze(1)
+        q_hats = _classwise_quantiles(cal_scores, cal_y, num_classes, alpha)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        raw_sets = test_probs >= (1.0 - q_hats.unsqueeze(0))
+        if method == "m_lac_hull":
+            post = apply_ordinal_postprocessing(
+                raw_sets, apply_empty_fallback=True, apply_ordinal_hull=True
+            )
+            final_sets = post["final"]
+            fallback_act = post["fallback_activated"]
+            hull_act = post["hull_activated"]
+        else:
+            final_sets = raw_sets
+            fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+            hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        inf_seconds = time.perf_counter() - inf_start
+        extra_meta["q_hats"] = [float(v.item()) for v in q_hats]
+    elif method == "aps":
+        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+        cal_scores = _aps_scores(cal_probs, u=u_cal).gather(1, cal_y.view(-1, 1)).squeeze(1)
+        q_hat = _exact_augmented_quantile(cal_scores, alpha)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        raw_sets = randomized_aps_prediction_sets(
+            test_probs, q_hat, randomized=True, disallow_zero_sets=False, generator=gen
+        )
+        inf_seconds = time.perf_counter() - inf_start
+        final_sets = raw_sets
+        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        extra_meta["q_hat"] = float(q_hat.item())
+    elif method in {"m_aps", "m_aps_hull"}:
+        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+        cal_scores = _aps_scores(cal_probs, u=u_cal).gather(1, cal_y.view(-1, 1)).squeeze(1)
+        q_hats = _classwise_quantiles(cal_scores, cal_y, num_classes, alpha)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        raw_sets = randomized_aps_prediction_sets(
+            test_probs, q_hats, randomized=True, disallow_zero_sets=False, generator=gen
+        )
+        if method == "m_aps_hull":
+            post = apply_ordinal_postprocessing(
+                raw_sets, apply_empty_fallback=True, apply_ordinal_hull=True
+            )
+            final_sets = post["final"]
+            fallback_act = post["fallback_activated"]
+            hull_act = post["hull_activated"]
+        else:
+            final_sets = raw_sets
+            fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+            hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        inf_seconds = time.perf_counter() - inf_start
+        extra_meta["q_hats"] = [float(v.item()) for v in q_hats]
+    elif method == "oaps":
+        cal_scores = oaps_entry_scores(cal_probs).gather(1, cal_y.view(-1, 1)).squeeze(1)
+        q_hat = _exact_augmented_quantile(cal_scores, alpha)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        raw_sets = oaps_prediction_sets(test_probs, q_hat)
+        inf_seconds = time.perf_counter() - inf_start
+        final_sets = raw_sets
+        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        extra_meta["q_hat"] = float(q_hat.item())
+    elif method in {"m_oaps", "m_oaps_hull"}:
+        cal_scores = oaps_entry_scores(cal_probs).gather(1, cal_y.view(-1, 1)).squeeze(1)
+        q_hats = _classwise_quantiles(cal_scores, cal_y, num_classes, alpha)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        raw_sets = oaps_entry_scores(test_probs) <= q_hats.unsqueeze(0)
+        if method == "m_oaps_hull":
+            post = apply_ordinal_postprocessing(
+                raw_sets, apply_empty_fallback=False, apply_ordinal_hull=True
+            )
+            final_sets = post["final"]
+            fallback_act = post["fallback_activated"]
+            hull_act = post["hull_activated"]
+        else:
+            final_sets = raw_sets
+            fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+            hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        inf_seconds = time.perf_counter() - inf_start
+        extra_meta["q_hats"] = [float(v.item()) for v in q_hats]
+    elif method == "raps":
+        k_reg, lam = tune_raps_hyperparameters(
+            val_probs,
+            val_y,
+            alpha=alpha,
+            randomized=True,
+            disallow_zero_sets=False,
+            seed=seed,
+        )
+        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+        cal_scores = (
+            raps_scores(cal_probs, k_reg=k_reg, lam=lam, u=u_cal)
+            .gather(1, cal_y.view(-1, 1))
+            .squeeze(1)
+        )
+        q_hat = _exact_augmented_quantile(cal_scores, alpha)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        raw_sets = raps_prediction_sets(
+            test_probs,
+            q_hat,
+            k_reg=k_reg,
+            lam=lam,
+            randomized=True,
+            disallow_zero_sets=False,
+            generator=gen,
+        )
+        inf_seconds = time.perf_counter() - inf_start
+        final_sets = raw_sets
+        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        extra_meta.update({"k_reg": k_reg, "lam": lam, "q_hat": float(q_hat.item())})
+    elif method == "clustered":
+        wrapper = ClusteredConformalWrapper(
+            torch.nn.Identity(),
+            num_classes=num_classes,
+            alpha=alpha,
+            num_clusters=2,
+            score_type="aps",
+            randomized=True,
+            seed=seed,
+        )
+        u_val = torch.rand((val_probs.shape[0], 1), generator=gen, dtype=val_probs.dtype)
+        val_scores = _aps_scores(val_probs, u=u_val).gather(1, val_y.view(-1, 1)).squeeze(1)
+        wrapper.fit_clusters_from_scores(val_scores, val_y)
+        u_cal = torch.rand((cal_probs.shape[0], 1), generator=gen, dtype=cal_probs.dtype)
+        cal_scores = _aps_scores(cal_probs, u=u_cal).gather(1, cal_y.view(-1, 1)).squeeze(1)
+        wrapper.calibrate_from_scores(cal_scores, cal_y)
+        cal_seconds = time.perf_counter() - cal_start
+        inf_start = time.perf_counter()
+        u_test = torch.rand((test_probs.shape[0], 1), generator=gen, dtype=test_probs.dtype)
+        raw_sets = _aps_scores(test_probs, u=u_test) <= wrapper.q_hats.unsqueeze(0)
+        inf_seconds = time.perf_counter() - inf_start
+        final_sets = raw_sets
+        fallback_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        hull_act = torch.zeros(test_probs.shape[0], dtype=torch.bool)
+        extra_meta["cluster_assignments"] = [
+            int(v.item()) for v in wrapper.cluster_assignments
+        ]
+        extra_meta["q_hats"] = [float(v.item()) for v in wrapper.q_hats]
+    else:
+        raise ValueError(f"Unsupported method: {method}")
+
+    return {
+        "raw_sets": raw_sets,
+        "final_sets": final_sets,
+        "fallback_activated": fallback_act,
+        "hull_activated": hull_act,
+        "calibration_seconds": cal_seconds,
+        "inference_seconds": inf_seconds,
+        "meta": extra_meta,
+    }
+
+
+def _rows_from_predictions(
+    *,
+    sample_ids: list[str],
+    y_true: torch.Tensor,
+    z_true: torch.Tensor,
+    test_probs: torch.Tensor,
+    raw_sets: torch.Tensor,
+    final_sets: torch.Tensor,
+    fallback_activated: torch.Tensor,
+    hull_activated: torch.Tensor,
+) -> list[dict[str, Any]]:
+    y_hat = test_probs.argmax(dim=1)
+    rows: list[dict[str, Any]] = []
+    for i, sample_id in enumerate(sample_ids):
+        raw_list = [
+            int(v)
+            for v in cast(list[int], cast(Any, torch.where(raw_sets[i])[0]).tolist())
+        ]
+        final_list = [
+            int(v)
+            for v in cast(list[int], cast(Any, torch.where(final_sets[i])[0]).tolist())
+        ]
+        rows.append(
+            {
+                "sample_id": sample_id,
+                "Y_ord": int(y_true[i].item()),
+                "Z": float(z_true[i].item()),
+                "point_prediction": int(y_hat[i].item()),
+                "prediction_set_raw": raw_list,
+                "prediction_set_final": final_list,
+                "fallback_activated": bool(fallback_activated[i].item()),
+                "hull_activated": bool(hull_activated[i].item()),
+                "class_probabilities": [
+                    float(p) for p in cast(list[float], cast(Any, test_probs[i]).tolist())
+                ],
+            }
+        )
+    return rows
+
+
+def _mean_std(values: list[float]) -> tuple[float, float]:
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size <= 1:
+        return float(arr.mean()), 0.0
+    return float(arr.mean()), float(arr.std(ddof=1))
+
+
+def _write_csv(path: Path, rows: list[dict[str, Any]]) -> None:
+    if not rows:
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fieldnames = list(rows[0].keys())
+    with path.open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def _update_readme_with_summary(
+    output_root: Path,
+    summary_rows: list[dict[str, Any]],
+    datasets: list[str],
+    seeds: list[int],
+    alphas: list[float],
+    methods: list[str],
+) -> None:
+    readme_path = output_root / "README.md"
+    alpha_01_rows = [r for r in summary_rows if abs(float(r["alpha"]) - 0.10) < 1e-6]
+    table_lines = [
+        "| Dataset | Method | Marginal (%) | Macro (%) | Worst-Class (%) | Mean Size | Frag. (%) | Hull Rate (%) | Hull Infl. |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for r in alpha_01_rows:
+        table_lines.append(
+            "| {dataset} | {method} | {marg:.1f}±{marg_std:.1f} | {mac:.1f}±{mac_std:.1f} | "
+            "{worst:.1f}±{worst_std:.1f} | {size:.2f}±{size_std:.2f} | {frag:.1f} | {hull:.1f} | {infl:.3f} |".format(
+                dataset=r["dataset"],
+                method=r["method"],
+                marg=100.0 * float(r["marginal_coverage_mean"]),
+                marg_std=100.0 * float(r["marginal_coverage_std"]),
+                mac=100.0 * float(r["macro_class_coverage_mean"]),
+                mac_std=100.0 * float(r["macro_class_coverage_std"]),
+                worst=100.0 * float(r["worst_class_coverage_mean"]),
+                worst_std=100.0 * float(r["worst_class_coverage_std"]),
+                size=float(r["mean_set_size_mean"]),
+                size_std=float(r["mean_set_size_std"]),
+                frag=100.0 * float(r["fragmented_set_rate_mean"]),
+                hull=100.0 * float(r["hull_activation_rate_mean"]),
+                infl=float(r["hull_inflation_mean"]),
+            )
+        )
+
+    content = "\n".join(
+        [
+            "# Step 1-A Experiment Summary (`journal_v1/step1a`)",
+            "",
+            f"- **Status**: Completed ({datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')})",
+            f"- **Datasets**: `{', '.join(datasets)}`",
+            f"- **Seeds**: `{seeds}`",
+            f"- **Alphas**: `{alphas}`",
+            f"- **Methods ({len(methods)})**: `{', '.join(methods)}`",
+            "",
+            "## Summary at `alpha = 0.10`",
+            "",
+            *table_lines,
+            "",
+            "## Artifacts",
+            "",
+            "- `cache/`: `{dataset}_seed{s}_logits.pt`",
+            "- `predictions/`: `{dataset}_{method}_alpha{a}_seed{s}_predictions.jsonl`",
+            "- `metrics/`: `{dataset}_{method}_alpha{a}_seed{s}_metrics.json`",
+            "- `summary/`: `step1a_run_results.csv`, `step1a_summary.csv`, `step1a_per_class_ci.csv`, `step1a_set_size_dist.csv`",
+            "",
+        ]
+    )
+    readme_path.write_text(content, encoding="utf-8")
+
+
+def run_calibrate_suite(
+    *,
+    output_root: Path,
+    datasets: list[str],
+    seeds: list[int],
+    alphas: list[float],
+    methods: list[str],
+    update_readme: bool = True,
+) -> None:
+    """Evaluate all methods and miscoverage levels from cached logits."""
+    pred_dir = output_root / "predictions"
+    metric_dir = output_root / "metrics"
+    summary_dir = output_root / "summary"
+    pred_dir.mkdir(parents=True, exist_ok=True)
+    metric_dir.mkdir(parents=True, exist_ok=True)
+    summary_dir.mkdir(parents=True, exist_ok=True)
+
+    run_rows: list[dict[str, Any]] = []
+    per_class_acc: dict[tuple[str, str, float, int], list[dict[str, Any]]] = defaultdict(list)
+    size_dist_acc: dict[tuple[str, str, float], list[dict[str, float]]] = defaultdict(list)
+
+    for dataset_name in datasets:
+        for seed in seeds:
+            cache_path = output_root / "cache" / f"{dataset_name}_seed{seed}_logits.pt"
+            if not cache_path.is_file():
+                raise FileNotFoundError(f"Missing cached logits: {cache_path}")
+            cached = cast(
+                dict[str, Any],
+                cast(Any, torch).load(cache_path, map_location="cpu", weights_only=False),
+            )
+            num_classes = int(cached["num_classes"])
+            val_probs = torch.softmax(cast(torch.Tensor, cached["val_logits"]), dim=1)
+            cal_probs = torch.softmax(cast(torch.Tensor, cached["cal_logits"]), dim=1)
+            test_probs = torch.softmax(cast(torch.Tensor, cached["test_logits"]), dim=1)
+            val_y = cast(torch.Tensor, cached["val_y"]).long()
+            cal_y = cast(torch.Tensor, cached["cal_y"]).long()
+            test_y = cast(torch.Tensor, cached["test_y"]).long()
+            test_z = cast(torch.Tensor, cached["test_z"]).float()
+            sample_ids = cast(list[str], cached["test_sample_ids"])
+
+            for alpha in alphas:
+                for method in methods:
+                    res = _run_method_on_cached_probs(
+                        method=method,
+                        val_probs=val_probs,
+                        val_y=val_y,
+                        cal_probs=cal_probs,
+                        cal_y=cal_y,
+                        test_probs=test_probs,
+                        num_classes=num_classes,
+                        alpha=alpha,
+                        seed=seed,
+                    )
+                    rows = _rows_from_predictions(
+                        sample_ids=sample_ids,
+                        y_true=test_y,
+                        z_true=test_z,
+                        test_probs=test_probs,
+                        raw_sets=res["raw_sets"],
+                        final_sets=res["final_sets"],
+                        fallback_activated=res["fallback_activated"],
+                        hull_activated=res["hull_activated"],
+                    )
+                    pred_path = (
+                        pred_dir
+                        / f"{dataset_name}_{method}_alpha{alpha:.2f}_seed{seed}_predictions.jsonl"
+                    )
+                    with pred_path.open("w", encoding="utf-8") as handle:
+                        for row in rows:
+                            handle.write(json.dumps(row) + "\n")
+
+                    eval_out = evaluate(rows, k=num_classes, alpha=alpha, ocqr=True)
+                    eval_out["runtime"] = {
+                        "calibration_seconds": float(res["calibration_seconds"]),
+                        "inference_seconds": float(res["inference_seconds"]),
+                    }
+                    eval_out["method_meta"] = res["meta"]
+                    metric_path = (
+                        metric_dir
+                        / f"{dataset_name}_{method}_alpha{alpha:.2f}_seed{seed}_metrics.json"
+                    )
+                    metric_path.write_text(json.dumps(eval_out, indent=2), encoding="utf-8")
+
+                    agg = cast(dict[str, float], eval_out["aggregate"])
+                    run_rows.append(
+                        {
+                            "dataset": dataset_name,
+                            "method": method,
+                            "alpha": alpha,
+                            "target_coverage": 1.0 - alpha,
+                            "seed": seed,
+                            "marginal_coverage": agg["marginal_coverage"],
+                            "macro_class_coverage": agg["macro_class_coverage"],
+                            "worst_class_coverage": agg["worst_class_coverage"],
+                            "mean_set_size": agg["mean_set_size"],
+                            "full_set_rate": agg["full_set_rate"],
+                            "fragmented_set_rate": agg["fragmented_set_rate"],
+                            "raw_empty_rate": agg["raw_empty_rate"],
+                            "fallback_activation_rate": agg["fallback_activation_rate"],
+                            "hull_activation_rate": agg["hull_activation_rate"],
+                            "hull_inflation": agg["hull_inflation"],
+                            "avg_sfs": agg["avg_sfs"],
+                            "avg_mdj": agg["avg_mdj"],
+                            "ccr": agg["ccr"],
+                            "calibration_ms": 1000.0 * float(res["calibration_seconds"]),
+                            "inference_ms": 1000.0 * float(res["inference_seconds"]),
+                        }
+                    )
+                    for pc in cast(list[dict[str, Any]], eval_out["per_class"]):
+                        per_class_acc[(dataset_name, method, alpha, int(pc["class_id"]))].append(pc)
+                    size_dist_acc[(dataset_name, method, alpha)].append(
+                        cast(dict[str, float], eval_out["set_size_distribution"]["rates"])
+                    )
+
+    _write_csv(summary_dir / "step1a_run_results.csv", run_rows)
+
+    grouped: dict[tuple[str, str, float], list[dict[str, Any]]] = defaultdict(list)
+    for row in run_rows:
+        grouped[(str(row["dataset"]), str(row["method"]), float(row["alpha"]))].append(row)
+
+    metric_cols = [
+        "marginal_coverage",
+        "macro_class_coverage",
+        "worst_class_coverage",
+        "mean_set_size",
+        "full_set_rate",
+        "fragmented_set_rate",
+        "raw_empty_rate",
+        "fallback_activation_rate",
+        "hull_activation_rate",
+        "hull_inflation",
+        "ccr",
+        "calibration_ms",
+        "inference_ms",
+    ]
+    summary_rows: list[dict[str, Any]] = []
+    for (dataset_name, method, alpha), grp in sorted(grouped.items()):
+        s_row: dict[str, Any] = {
+            "dataset": dataset_name,
+            "method": method,
+            "alpha": alpha,
+            "target_coverage": 1.0 - alpha,
+            "n_runs": len(grp),
+        }
+        for col in metric_cols:
+            m_val, s_val = _mean_std([float(r[col]) for r in grp])
+            s_row[f"{col}_mean"] = m_val
+            s_row[f"{col}_std"] = s_val
+        summary_rows.append(s_row)
+    _write_csv(summary_dir / "step1a_summary.csv", summary_rows)
+
+    per_class_rows: list[dict[str, Any]] = []
+    for (dataset_name, method, alpha, cid), grp in sorted(per_class_acc.items()):
+        cov_m, cov_s = _mean_std([float(r["coverage"]) for r in grp])
+        size_m, size_s = _mean_std([float(r["mean_set_size"]) for r in grp])
+        count = int(grp[0]["count"])
+        ci_low, ci_high = wilson_confidence_interval(round(cov_m * count), count)
+        per_class_rows.append(
+            {
+                "dataset": dataset_name,
+                "method": method,
+                "alpha": alpha,
+                "class_id": cid,
+                "test_count": count,
+                "coverage_mean": cov_m,
+                "coverage_std": cov_s,
+                "wilson_ci95_low": ci_low,
+                "wilson_ci95_high": ci_high,
+                "mean_set_size_mean": size_m,
+                "mean_set_size_std": size_s,
+            }
+        )
+    _write_csv(summary_dir / "step1a_per_class_ci.csv", per_class_rows)
+
+    size_rows: list[dict[str, Any]] = []
+    for (dataset_name, method, alpha), grp in sorted(size_dist_acc.items()):
+        row_out: dict[str, Any] = {
+            "dataset": dataset_name,
+            "method": method,
+            "alpha": alpha,
+        }
+        for size_key in sorted(grp[0].keys(), key=int):
+            m_val, s_val = _mean_std([float(d[size_key]) for d in grp])
+            row_out[f"size_{size_key}_rate_mean"] = m_val
+            row_out[f"size_{size_key}_rate_std"] = s_val
+        size_rows.append(row_out)
+    _write_csv(summary_dir / "step1a_set_size_dist.csv", size_rows)
+
+    if update_readme:
+        _update_readme_with_summary(output_root, summary_rows, datasets, seeds, alphas, methods)
+    logger.info(f"Step 1-A calibration summary written to {summary_dir}")
+
+
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Step 1-A cluster evaluation")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_ext = sub.add_parser("extract", help="Cache val/cal/test logits for one dataset/seed")
+    p_ext.add_argument("--dataset", required=True, choices=("retinamnist", "utkface"))
+    p_ext.add_argument("--seed", type=int, required=True)
+    p_ext.add_argument("--data-dir", type=Path, required=True)
+    p_ext.add_argument("--manifest-path", type=Path, required=True)
+    p_ext.add_argument("--checkpoint-path", type=Path, required=True)
+    p_ext.add_argument(
+        "--output-root",
+        type=Path,
+        default=Path(os.environ.get("STEP1A_OUTPUT_ROOT", "./outputs/step1a")),
+    )
+    p_ext.add_argument("--batch-size", type=int, default=128)
+    p_ext.add_argument("--num-workers", type=int, default=4)
+    p_ext.add_argument("--device", default="auto")
+
+    p_cal = sub.add_parser("calibrate", help="Run all baselines and alphas on cached logits")
+    p_cal.add_argument(
+        "--output-root",
+        type=Path,
+        default=Path(os.environ.get("STEP1A_OUTPUT_ROOT", "./outputs/step1a")),
+    )
+    p_cal.add_argument("--datasets", nargs="+", default=["retinamnist", "utkface"])
+    p_cal.add_argument("--seeds", nargs="+", type=int, default=[0, 1, 2, 3, 4])
+    p_cal.add_argument("--alphas", nargs="+", type=float, default=[0.05, 0.10, 0.15, 0.20])
+    p_cal.add_argument("--methods", nargs="+", default=list(ALL_METHODS))
+    p_cal.add_argument("--no-update-readme", action="store_true")
+
+    return parser.parse_args()
+
+
+def main() -> None:
+    args = _parse_args()
+    if args.command == "extract":
+        extract_logits_cache(
+            dataset_name=str(args.dataset),
+            seed=int(args.seed),
+            data_dir=Path(args.data_dir),
+            manifest_path=Path(args.manifest_path),
+            checkpoint_path=Path(args.checkpoint_path),
+            output_root=Path(args.output_root),
+            batch_size=int(args.batch_size),
+            num_workers=int(args.num_workers),
+            device_arg=str(args.device),
+        )
+    elif args.command == "calibrate":
+        run_calibrate_suite(
+            output_root=Path(args.output_root),
+            datasets=[str(d) for d in args.datasets],
+            seeds=[int(s) for s in args.seeds],
+            alphas=[float(a) for a in args.alphas],
+            methods=[str(m) for m in args.methods],
+            update_readme=not bool(args.no_update_readme),
+        )
+
+
+if __name__ == "__main__":
+    main()
