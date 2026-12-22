@@ -952,13 +952,15 @@ class ClsCPWrapper(L.LightningModule):
 
 
 class APSWrapper(L.LightningModule):
-    """Adaptive Prediction Sets (APS) for Classification."""
+    """Adaptive Prediction Sets (APS / M-APS) following Romano et al. (2020)."""
 
     base_model: nn.Module
     alpha: float
     num_classes: int
     class_mapping: dict[str, int]
     thresholds: list[float]
+    randomized: bool
+    disallow_zero_sets: bool
     q_hat: torch.Tensor
     q_hats: torch.Tensor
     test_uq_metrics: ClassificationUQMetrics
@@ -971,6 +973,9 @@ class APSWrapper(L.LightningModule):
         class_wise: bool = False,
         class_mapping: dict[str, int] | None = None,
         thresholds: list[float] | None = None,
+        randomized: bool = True,
+        disallow_zero_sets: bool = False,
+        seed: int | None = None,
     ) -> None:
         super().__init__()
         self.base_model = trained_model
@@ -979,6 +984,11 @@ class APSWrapper(L.LightningModule):
         self.num_classes = num_classes
         self.class_mapping = class_mapping or {"FQ": 0, "B": 1, "C": 2, "M": 3, "X": 4}
         self.thresholds = thresholds or [2.0, 3.0, 4.0, 5.0]
+        self.randomized = randomized
+        self.disallow_zero_sets = disallow_zero_sets
+        self._generator: torch.Generator | None = (
+            torch.Generator().manual_seed(seed) if seed is not None else None
+        )
 
         if self.class_wise:
             self.register_buffer("q_hats", torch.ones(num_classes) * 1.0)
@@ -995,15 +1005,27 @@ class APSWrapper(L.LightningModule):
                 return i + 1
         return len(self.thresholds)
 
+    def _sample_u(
+        self, batch_size: int, dtype: torch.dtype, device: torch.device
+    ) -> torch.Tensor | None:
+        if not self.randomized:
+            return None
+        if self._generator is not None:
+            return torch.rand(
+                (batch_size, 1), generator=self._generator, dtype=dtype
+            ).to(device)
+        return torch.rand((batch_size, 1), dtype=dtype, device=device)
+
     def _compute_class_aps_scores(self, probs: torch.Tensor) -> torch.Tensor:
-        return _aps_scores(probs)
+        u = self._sample_u(probs.shape[0], probs.dtype, probs.device)
+        return _aps_scores(probs, u=u)
 
     def calibrate(self, dataloader: Iterable[tuple[torch.Tensor, ...]]) -> None:
-        """Runs calibration to find the scalar 'q_hat'."""
+        """Calibrate APS or Mondrian M-APS threshold(s) from calibration data."""
         lgr_logger.info("Starting APS Calibration...")
         self.base_model.eval()
-        class_scores: list[list[float]] = [[] for _ in range(self.num_classes)]
         scores: list[torch.Tensor] = []
+        labels: list[torch.Tensor] = []
         device = self.device
         with torch.no_grad():
             for batch in dataloader:
@@ -1011,61 +1033,42 @@ class APSWrapper(L.LightningModule):
                 x, y = x.to(device), y.to(device)
                 logits = cast(torch.Tensor, self.base_model(x))
                 probs = torch.softmax(logits, dim=1)
+                aps_scores = self._compute_class_aps_scores(probs)
+                scores.append(aps_scores.gather(1, y.view(-1, 1)).squeeze(1))
+                labels.append(y)
 
-                if self.class_wise:
-                    aps_scores = self._compute_class_aps_scores(probs)
-                    for i in range(len(y)):
-                        cls_idx = (
-                            int(y[i])
-                            if len(batch) >= 3
-                            else self._get_class_idx_from_value(y[i])
-                        )
-                        class_scores[cls_idx].append(float(aps_scores[i, y[i]].item()))
-                else:
-                    scores.append(
-                        _aps_scores(probs).gather(1, y.view(-1, 1)).squeeze(1)
-                    )
+        all_scores = torch.cat(scores)
+        all_labels = torch.cat(labels)
 
         if self.class_wise:
             for i in range(self.num_classes):
-                if len(class_scores[i]) > 0:
-                    scores_tensor = torch.tensor(class_scores[i], device=device)
-                    self.q_hats[i] = _exact_augmented_quantile(
-                        scores_tensor, self.alpha
-                    )
-                else:
+                class_scores = all_scores[all_labels == i]
+                self.q_hats[i] = _exact_augmented_quantile(
+                    class_scores, self.alpha
+                )
+                if class_scores.numel() == 0:
                     lgr_logger.warning(f"Class {i} has no samples. Using +inf.")
-                    self.q_hats[i] = float("inf")
             lgr_logger.info(f"Calibration Complete. Q_hats = {self.q_hats}")
         else:
-            all_scores = torch.cat(scores)
             self.q_hat = _exact_augmented_quantile(all_scores, self.alpha)
             lgr_logger.info(f"Calibration Complete. Q_hat = {self.q_hat.item():.4f}")
 
     def predict_step(
         self, batch: tuple[torch.Tensor, ...], batch_idx: int
     ) -> dict[str, torch.Tensor]:
-        """Returns the Adaptive Prediction Set."""
+        """Return the Adaptive Prediction Set using Romano et al. (2020)."""
         x, y = batch[0], _classification_labels(batch)
         logits = cast(torch.Tensor, self.base_model(x))
         probs = torch.softmax(logits, dim=1)
-
-        batch_size, k_classes = probs.shape
-        prediction_sets = torch.zeros(
-            batch_size, k_classes, dtype=torch.bool, device=probs.device
+        u = self._sample_u(probs.shape[0], probs.dtype, probs.device)
+        threshold = self.q_hats if self.class_wise else self.q_hat
+        prediction_sets = randomized_aps_prediction_sets(
+            probs,
+            threshold,
+            u=u,
+            randomized=self.randomized,
+            disallow_zero_sets=self.disallow_zero_sets,
         )
-
-        if self.class_wise:
-            aps_scores = self._compute_class_aps_scores(probs)
-            for i in range(batch_size):
-                for k in range(k_classes):
-                    if aps_scores[i, k] <= self.q_hats[k]:
-                        prediction_sets[i, k] = True
-                if prediction_sets[i].sum() == 0:
-                    _, top_class = torch.max(probs[i], 0)
-                    prediction_sets[i, top_class] = True
-        else:
-            prediction_sets = aps_prediction_sets(probs, self.q_hat)
 
         return {
             "probs": probs,
@@ -1728,19 +1731,81 @@ class BinomialLACWrapper(L.LightningModule):
         return out
 
 
-def _aps_scores(probs: torch.Tensor) -> torch.Tensor:
-    """APS cumulative-mass scores with stable class-index tie breaking."""
-    _, num_classes = probs.shape
+def _aps_scores(
+    probs: torch.Tensor, u: torch.Tensor | None = None
+) -> torch.Tensor:
+    """APS cumulative-mass scores with optional uniform tie-breaking.
+
+    When ``u`` is ``None``, returns the deterministic inclusive cumulative mass
+    through each class (equivalent to ``u = 1``). When ``u`` is provided with
+    shape ``(batch,)`` or ``(batch, 1)``, returns the Romano et al. (2020)
+    randomized score ``V_before(x, k) + u * p_k(x)``.
+    """
+    if probs.ndim != 2 or probs.shape[1] == 0:
+        raise ValueError("APS probabilities must have shape (batch, classes).")
+    if not torch.isfinite(probs).all():
+        raise ValueError("APS probabilities must be finite.")
+    batch_size, num_classes = probs.shape
     sorted_probs, sorted_indices = torch.sort(
         probs, dim=1, descending=True, stable=True
     )
+    cum_through = torch.cumsum(sorted_probs, dim=1)
+    if u is None:
+        sorted_scores = cum_through
+    else:
+        u_tensor = torch.as_tensor(u, dtype=probs.dtype, device=probs.device)
+        if u_tensor.ndim == 1:
+            u_tensor = u_tensor.unsqueeze(1)
+        if u_tensor.shape != (batch_size, 1):
+            raise ValueError("APS randomization draw must have shape (batch, 1).")
+        cum_before = cum_through - sorted_probs
+        sorted_scores = cum_before + u_tensor * sorted_probs
     ranks = torch.empty_like(sorted_indices)
     ranks.scatter_(
         1,
         sorted_indices,
         torch.arange(num_classes, device=probs.device).expand_as(sorted_indices),
     )
-    return torch.cumsum(sorted_probs, dim=1).gather(1, ranks)
+    return sorted_scores.gather(1, ranks)
+
+
+def randomized_aps_prediction_sets(
+    probs: torch.Tensor,
+    q_hat: float | torch.Tensor,
+    *,
+    u: torch.Tensor | None = None,
+    randomized: bool = True,
+    disallow_zero_sets: bool = False,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor:
+    """Return Romano et al. (2020) APS prediction sets for pooled or Mondrian thresholds.
+
+    Evaluates ``V_before(x, k) + u * p_k(x) <= q`` per class, supporting both
+    scalar pooled thresholds and per-class Mondrian thresholds ``(num_classes,)``.
+    """
+    if probs.ndim != 2 or probs.shape[1] == 0:
+        raise ValueError("APS probabilities must have shape (batch, classes).")
+    batch_size = probs.shape[0]
+    if randomized and u is None:
+        if generator is not None:
+            u = torch.rand(
+                (batch_size, 1), generator=generator, dtype=probs.dtype
+            ).to(probs.device)
+        else:
+            u = torch.rand((batch_size, 1), dtype=probs.dtype, device=probs.device)
+    elif not randomized:
+        u = None
+    scores = _aps_scores(probs, u=u)
+    threshold = torch.as_tensor(q_hat, dtype=probs.dtype, device=probs.device)
+    if threshold.ndim == 1:
+        threshold = threshold.unsqueeze(0)
+    prediction_sets = scores <= threshold
+    if disallow_zero_sets:
+        empty_mask = ~prediction_sets.any(dim=1)
+        if empty_mask.any():
+            top_classes = probs[empty_mask].argmax(dim=1)
+            prediction_sets[empty_mask, top_classes] = True
+    return prediction_sets
 
 
 def aps_prediction_sets(

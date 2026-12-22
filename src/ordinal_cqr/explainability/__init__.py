@@ -16,6 +16,7 @@ from .poshoc_uc import (
     aps_prediction_sets,
     oaps_entry_scores,
     oaps_prediction_sets,
+    randomized_aps_prediction_sets,
 )
 
 __all__ = [
@@ -36,4 +37,5 @@ __all__ = [
     "aps_prediction_sets",
     "oaps_entry_scores",
     "oaps_prediction_sets",
+    "randomized_aps_prediction_sets",
 ]

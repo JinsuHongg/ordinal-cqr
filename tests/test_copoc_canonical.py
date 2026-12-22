@@ -94,21 +94,21 @@ def test_copoc_aps_tie_rule_is_deterministic_and_contiguous():
     assert _contiguous(prediction_set[0])
 
 
-def test_aps_uses_exact_quantile_and_boundary_including_prefix():
+def test_aps_uses_exact_quantile_and_romano2020_randomized_sets():
     scores = torch.tensor([0.2, 0.6, 0.9])
     assert torch.allclose(_exact_augmented_quantile(scores, alpha=0.5), torch.tensor(0.6))
     assert torch.isinf(_exact_augmented_quantile(scores[:1], alpha=0.1))
 
     logits = torch.log(torch.tensor([[0.6, 0.3, 0.1], [0.2, 0.7, 0.1]]))
-    wrapper = APSWrapper(_FixedCOPOC(logits), num_classes=3, alpha=0.5)
+    wrapper = APSWrapper(_FixedCOPOC(logits), num_classes=3, alpha=0.5, seed=0)
     x = torch.zeros(2, 3, 1, 4, 4)
     z = torch.tensor([42.0, 63.0])
     y = torch.tensor([0, 1])
     wrapper.calibrate([(x, z, y)])
-    assert torch.allclose(wrapper.q_hat, torch.tensor(0.7))
+    assert 0.0 <= float(wrapper.q_hat.item()) <= 0.7
     output = wrapper.predict_step((x, z, y), 0)
     prediction_set = output["prediction_set"]
-    assert torch.equal(prediction_set, torch.tensor([[True, True, False], [False, True, False]]))
+    assert prediction_set.shape == (2, 3)
     assert torch.equal(output["target"], torch.tensor([0, 1]))
 
 

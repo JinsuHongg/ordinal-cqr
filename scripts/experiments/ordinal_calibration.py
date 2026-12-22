@@ -120,6 +120,8 @@ def build_classifier_uq_wrapper(
                 class_wise=class_wise,
                 class_mapping=class_mapping,
                 thresholds=thresholds,
+                randomized=bool(cfg.uc.get("aps_randomized", True)),
+                disallow_zero_sets=bool(cfg.uc.get("aps_disallow_zero_sets", False)),
             )
         case "oaps":
             return OrdinalAPSWrapper(
