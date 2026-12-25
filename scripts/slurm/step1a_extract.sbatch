@@ -11,7 +11,10 @@
 
 set -euo pipefail
 
-PROJECT_DIR="${PROJECT_DIR:-/home/user/j/jhong36/project/ordinal-cqr}"
+DEFAULT_PROJECT_DIR="${SLURM_SUBMIT_DIR:-/home/user/j/jhong36/project/ordinal-cqr}"
+if [[ -z "${PROJECT_DIR:-}" || ! -d "${PROJECT_DIR}" ]]; then
+  PROJECT_DIR="${DEFAULT_PROJECT_DIR}"
+fi
 CONFIG_PATH="${CONFIG_PATH:-${PROJECT_DIR}/configs/cls/CLS_step1a_eval.yaml}"
 STEP1A_OUTPUT_ROOT="${STEP1A_OUTPUT_ROOT:-/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a}"
 PYTHON_BIN="${PYTHON_BIN:-/home/user/j/jhong36/miniforge3/envs/ocqr/bin/python}"
