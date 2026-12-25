@@ -285,6 +285,77 @@ def _make_loader(
     )
 
 
+def _resolve_wandb_mode(
+    wandb_cfg: dict[str, Any], mode_override: str | None = None
+) -> str:
+    """Resolve wandb mode from CLI override, environment, or YAML config."""
+    if mode_override is not None:
+        return mode_override
+    env_mode = os.environ.get("WANDB_MODE")
+    if env_mode:
+        return env_mode.strip().lower()
+    return "offline" if bool(wandb_cfg.get("offline", True)) else "online"
+
+
+def _init_wandb_run(
+    *,
+    wandb_cfg: dict[str, Any] | None,
+    mode_override: str | None,
+    dataset_name: str,
+    seed: int,
+    architecture: str,
+    output_root: Path,
+    run_config: dict[str, Any],
+) -> Any | None:
+    """Initialize a wandb run for QR training when enabled, else return None."""
+    if not wandb_cfg or not bool(wandb_cfg.get("enabled", True)):
+        return None
+    mode = _resolve_wandb_mode(wandb_cfg, mode_override=mode_override)
+    if mode == "disabled":
+        return None
+    if mode not in {"online", "offline"}:
+        raise ValueError(f"Unsupported wandb mode: {mode}")
+
+    # Lazy import avoids wandb startup overhead during calibration-only runs.
+    import wandb
+
+    save_dir = Path(str(wandb_cfg.get("save_dir") or output_root))
+    save_dir.mkdir(parents=True, exist_ok=True)
+    raw_entity = os.environ.get("WANDB_ENTITY") or wandb_cfg.get("entity")
+    entity = None if raw_entity in (None, "", "null", "None") else str(raw_entity)
+    raw_tags = wandb_cfg.get("tags", wandb_cfg.get("tag", []))
+    tags = [str(tag) for tag in cast(Sequence[Any], raw_tags)]
+    tags.extend([dataset_name, f"seed{seed}"])
+
+    return cast(Any, wandb).init(
+        entity=entity,
+        project=str(wandb_cfg.get("project", "uncertainty-medmnist_classification")),
+        group=f"step1b_{dataset_name}",
+        name=f"{dataset_name}_{architecture}_mqr_seed{seed}",
+        dir=str(save_dir),
+        mode=mode,
+        save_code=bool(wandb_cfg.get("save_code", False)),
+        notes=str(wandb_cfg.get("notes", "")),
+        tags=tags,
+        config=run_config,
+    )
+
+
+def _finish_wandb_run(
+    run: Any | None,
+    *,
+    exit_code: int = 0,
+    summary: dict[str, Any] | None = None,
+) -> None:
+    """Record optional final summary fields and close an active wandb run."""
+    if run is None:
+        return
+    if summary:
+        for key, value in summary.items():
+            run.summary[key] = value
+    run.finish(exit_code=exit_code)
+
+
 def train_multiquantile_qr(
     *,
     dataset_name: str,
@@ -295,6 +366,8 @@ def train_multiquantile_qr(
     output_root: Path,
     config_sha256: str,
     max_epochs_override: int | None = None,
+    wandb_cfg: dict[str, Any] | None = None,
+    wandb_mode_override: str | None = None,
 ) -> Path:
     """Train one multi-quantile ResNet QR model and cache val/cal/test predictions."""
     start = time.perf_counter()
@@ -302,6 +375,7 @@ def train_multiquantile_qr(
     device = _resolve_device(str(train_cfg.get("device", "auto")))
     data_dir = Path(str(ds_cfg["data_dir"]))
     manifest_path = Path(str(ds_cfg["manifest_path"]))
+    manifest_sha256 = _sha256_file(manifest_path)
     image_size = int(ds_cfg.get("image_size", 128))
     norm_mean = [float(v) for v in ds_cfg.get("norm_mean", [0.5])]
     norm_std = [float(v) for v in ds_cfg.get("norm_std", [0.5])]
@@ -319,134 +393,185 @@ def train_multiquantile_qr(
     architecture = str(train_cfg.get("architecture", "resnet18"))
     pin_memory = device.type == "cuda"
 
-    splits = _load_manifest_splits(manifest_path)
-    train_loader = _make_loader(
-        splits["train"],
-        dataset_name,
-        data_dir,
-        image_size=image_size,
-        norm_mean=norm_mean,
-        norm_std=norm_std,
-        is_train=True,
-        random_horizontal_flip=flip,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-    val_loader = _make_loader(
-        splits["validation"],
-        dataset_name,
-        data_dir,
-        image_size=image_size,
-        norm_mean=norm_mean,
-        norm_std=norm_std,
-        is_train=False,
-        random_horizontal_flip=False,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-    cal_loader = _make_loader(
-        splits["calibration"],
-        dataset_name,
-        data_dir,
-        image_size=image_size,
-        norm_mean=norm_mean,
-        norm_std=norm_std,
-        is_train=False,
-        random_horizontal_flip=False,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-    test_loader = _make_loader(
-        splits["test"],
-        dataset_name,
-        data_dir,
-        image_size=image_size,
-        norm_mean=norm_mean,
-        norm_std=norm_std,
-        is_train=False,
-        random_horizontal_flip=False,
-        batch_size=batch_size,
-        num_workers=num_workers,
-        pin_memory=pin_memory,
-    )
-
-    model = _build_qr_backbone(architecture, len(quantiles), dropout).to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
-    q_tensor = torch.tensor(quantiles, dtype=torch.float32, device=device)
-
-    best_val_loss = math.inf
-    best_epoch = -1
-    best_state: dict[str, torch.Tensor] | None = None
-    history: list[dict[str, float | int]] = []
-
-    for epoch in range(max_epochs):
-        tr_loss = _train_epoch(model, train_loader, optimizer, q_tensor, device)
-        val_loss = _evaluate_val_loss(model, val_loader, q_tensor, device)
-        history.append({"epoch": epoch, "train_loss": tr_loss, "val_loss": val_loss})
-        if val_loss < best_val_loss:
-            best_val_loss = val_loss
-            best_epoch = epoch
-            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-
-    if best_state is None:
-        raise RuntimeError("Training completed without recording a valid checkpoint.")
-
-    ckpt_dir = output_root / "checkpoints"
-    cache_dir = output_root / "cache"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir.mkdir(parents=True, exist_ok=True)
-
-    ckpt_path = ckpt_dir / f"{dataset_name}_qr_seed{seed}.pt"
-    ckpt_payload = {
-        "model": best_state,
-        "epoch": best_epoch,
-        "validation_loss": best_val_loss,
-        "quantiles": quantiles,
-        "architecture": architecture,
-        "dropout": dropout,
-        "config_sha256": config_sha256,
-        "history": history,
-    }
-    cast(Any, torch).save(ckpt_payload, ckpt_path)
-
-    model.load_state_dict(best_state, strict=True)
-    model.to(device)
-
-    train_wall = time.perf_counter() - start
-    cache_payload: dict[str, Any] = {
+    run_config: dict[str, Any] = {
         "dataset": dataset_name,
         "seed": seed,
         "num_classes": int(ds_cfg["num_classes"]),
         "thresholds": [float(t) for t in ds_cfg["thresholds"]],
         "quantiles": quantiles,
         "architecture": architecture,
+        "dropout": dropout,
+        "optimizer": str(train_cfg.get("optimizer", "adamw")),
+        "learning_rate": lr,
+        "weight_decay": weight_decay,
+        "batch_size": batch_size,
+        "max_epochs": max_epochs,
         "config_sha256": config_sha256,
-        "manifest_path": str(manifest_path),
-        "manifest_sha256": _sha256_file(manifest_path),
-        "checkpoint_path": str(ckpt_path),
-        "checkpoint_epoch": best_epoch,
-        "checkpoint_val_loss": best_val_loss,
-        "train_wall_seconds": train_wall,
+        "manifest_sha256": manifest_sha256,
     }
-    for key_prefix, loader in (
-        ("val", val_loader),
-        ("cal", cal_loader),
-        ("test", test_loader),
-    ):
-        split_data = _predict_split_quantiles(model, loader, device)
-        for subkey, value in split_data.items():
-            cache_payload[f"{key_prefix}_{subkey}"] = value
-
-    cache_path = cache_dir / f"{dataset_name}_seed{seed}_quantiles.pt"
-    cast(Any, torch).save(cache_payload, cache_path)
-    logger.info(
-        f"Trained {dataset_name} multi-quantile QR seed={seed} "
-        f"(best_epoch={best_epoch}, val_loss={best_val_loss:.4f}, wall={train_wall:.1f}s)"
+    wandb_run = _init_wandb_run(
+        wandb_cfg=wandb_cfg,
+        mode_override=wandb_mode_override,
+        dataset_name=dataset_name,
+        seed=seed,
+        architecture=architecture,
+        output_root=output_root,
+        run_config=run_config,
     )
-    return cache_path
+    wandb_exit_code = 1
+    wandb_summary: dict[str, Any] | None = None
+    try:
+        splits = _load_manifest_splits(manifest_path)
+        train_loader = _make_loader(
+            splits["train"],
+            dataset_name,
+            data_dir,
+            image_size=image_size,
+            norm_mean=norm_mean,
+            norm_std=norm_std,
+            is_train=True,
+            random_horizontal_flip=flip,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+        val_loader = _make_loader(
+            splits["validation"],
+            dataset_name,
+            data_dir,
+            image_size=image_size,
+            norm_mean=norm_mean,
+            norm_std=norm_std,
+            is_train=False,
+            random_horizontal_flip=False,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+        cal_loader = _make_loader(
+            splits["calibration"],
+            dataset_name,
+            data_dir,
+            image_size=image_size,
+            norm_mean=norm_mean,
+            norm_std=norm_std,
+            is_train=False,
+            random_horizontal_flip=False,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+        test_loader = _make_loader(
+            splits["test"],
+            dataset_name,
+            data_dir,
+            image_size=image_size,
+            norm_mean=norm_mean,
+            norm_std=norm_std,
+            is_train=False,
+            random_horizontal_flip=False,
+            batch_size=batch_size,
+            num_workers=num_workers,
+            pin_memory=pin_memory,
+        )
+
+        model = _build_qr_backbone(architecture, len(quantiles), dropout).to(device)
+        optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
+        q_tensor = torch.tensor(quantiles, dtype=torch.float32, device=device)
+
+        best_val_loss = math.inf
+        best_epoch = -1
+        best_state: dict[str, torch.Tensor] | None = None
+        history: list[dict[str, float | int]] = []
+
+        for epoch in range(max_epochs):
+            tr_loss = _train_epoch(model, train_loader, optimizer, q_tensor, device)
+            val_loss = _evaluate_val_loss(model, val_loader, q_tensor, device)
+            history.append({"epoch": epoch, "train_loss": tr_loss, "val_loss": val_loss})
+            if val_loss < best_val_loss:
+                best_val_loss = val_loss
+                best_epoch = epoch
+                best_state = {
+                    k: v.detach().cpu().clone() for k, v in model.state_dict().items()
+                }
+            if wandb_run is not None:
+                wandb_run.log(
+                    {
+                        "epoch": epoch,
+                        "train_loss": tr_loss,
+                        "val_loss": val_loss,
+                        "best_val_loss": best_val_loss,
+                        "lr": float(optimizer.param_groups[0]["lr"]),
+                    },
+                    step=epoch,
+                )
+
+        if best_state is None:
+            raise RuntimeError("Training completed without recording a valid checkpoint.")
+
+        ckpt_dir = output_root / "checkpoints"
+        cache_dir = output_root / "cache"
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+
+        ckpt_path = ckpt_dir / f"{dataset_name}_qr_seed{seed}.pt"
+        ckpt_payload = {
+            "model": best_state,
+            "epoch": best_epoch,
+            "validation_loss": best_val_loss,
+            "quantiles": quantiles,
+            "architecture": architecture,
+            "dropout": dropout,
+            "config_sha256": config_sha256,
+            "history": history,
+        }
+        cast(Any, torch).save(ckpt_payload, ckpt_path)
+
+        model.load_state_dict(best_state, strict=True)
+        model.to(device)
+
+        train_wall = time.perf_counter() - start
+        cache_payload: dict[str, Any] = {
+            "dataset": dataset_name,
+            "seed": seed,
+            "num_classes": int(ds_cfg["num_classes"]),
+            "thresholds": [float(t) for t in ds_cfg["thresholds"]],
+            "quantiles": quantiles,
+            "architecture": architecture,
+            "config_sha256": config_sha256,
+            "manifest_path": str(manifest_path),
+            "manifest_sha256": manifest_sha256,
+            "checkpoint_path": str(ckpt_path),
+            "checkpoint_epoch": best_epoch,
+            "checkpoint_val_loss": best_val_loss,
+            "train_wall_seconds": train_wall,
+        }
+        for key_prefix, loader in (
+            ("val", val_loader),
+            ("cal", cal_loader),
+            ("test", test_loader),
+        ):
+            split_data = _predict_split_quantiles(model, loader, device)
+            for subkey, value in split_data.items():
+                cache_payload[f"{key_prefix}_{subkey}"] = value
+
+        cache_path = cache_dir / f"{dataset_name}_seed{seed}_quantiles.pt"
+        cast(Any, torch).save(cache_payload, cache_path)
+        wandb_summary = {
+            "best_epoch": best_epoch,
+            "best_val_loss": best_val_loss,
+            "train_wall_seconds": train_wall,
+            "checkpoint_path": str(ckpt_path),
+            "cache_path": str(cache_path),
+        }
+        wandb_exit_code = 0
+        logger.info(
+            f"Trained {dataset_name} multi-quantile QR seed={seed} "
+            f"(best_epoch={best_epoch}, val_loss={best_val_loss:.4f}, wall={train_wall:.1f}s)"
+        )
+        return cache_path
+    finally:
+        _finish_wandb_run(wandb_run, exit_code=wandb_exit_code, summary=wandb_summary)
 
 
 def _ocqr_raw_sets(
@@ -944,6 +1069,12 @@ def _parse_args() -> argparse.Namespace:
     p_tr.add_argument("--seed", type=int, required=True)
     p_tr.add_argument("--output-root", type=Path, default=None)
     p_tr.add_argument("--max-epochs", type=int, default=None)
+    p_tr.add_argument("--no-wandb", action="store_true")
+    p_tr.add_argument(
+        "--wandb-mode",
+        choices=("online", "offline", "disabled"),
+        default=None,
+    )
 
     p_cal = sub.add_parser("calibrate", help="Run OCQR variants across alphas on cached quantiles")
     p_cal.add_argument("--config", type=Path, required=True)
@@ -967,6 +1098,17 @@ def main() -> None:
     if args.command == "train":
         ds_name = str(args.dataset)
         ds_cfg = cast(dict[str, dict[str, Any]], cfg["datasets"])[ds_name]
+        wandb_cfg_raw = cfg.get("wandb")
+        wandb_cfg = (
+            dict(cast(dict[str, Any], wandb_cfg_raw))
+            if wandb_cfg_raw is not None
+            else None
+        )
+        wandb_mode_override = (
+            "disabled"
+            if bool(args.no_wandb)
+            else cast(str | None, args.wandb_mode)
+        )
         train_multiquantile_qr(
             dataset_name=ds_name,
             seed=int(args.seed),
@@ -976,6 +1118,8 @@ def main() -> None:
             output_root=output_root,
             config_sha256=str(cfg["config_sha256"]),
             max_epochs_override=cast(int | None, args.max_epochs),
+            wandb_cfg=wandb_cfg,
+            wandb_mode_override=wandb_mode_override,
         )
     elif args.command == "calibrate":
         cal_cfg = cast(dict[str, Any], cfg["calibrate"])

@@ -36,6 +36,17 @@ step1b:
     num_workers: 4
     device: auto
 
+  wandb:
+    enabled: true
+    entity: null
+    project: ${oc.env:WANDB_PROJECT,uncertainty-medmnist_classification}
+    offline: true
+    save_dir: ${oc.env:STEP1B_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1b}
+    log_model: false
+    save_code: false
+    notes: Unified 8-quantile ResNet-18 QR training for Step 1-B
+    tags: [step1b, multi-quantile, qr, resnet18]
+
   calibrate:
     update_readme: true
     readme_highlight_alpha: 0.10

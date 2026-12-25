@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import sys
+import types
 from pathlib import Path
 from typing import Any, cast
 
+import pytest
 import torch
 
 SCRIPT_PATH = Path(__file__).parents[1] / "scripts/experiments/step1b_eval.py"
@@ -122,3 +125,99 @@ def test_step1b_calibrate_suite_end_to_end(tmp_path: Path) -> None:
     assert meta["provenance"]["config_sha256"] == cfg["config_sha256"]
     assert meta["method_meta"]["lower_quantile_level"] == 0.05
     assert meta["method_meta"]["upper_quantile_level"] == 0.95
+
+
+def test_step1b_wandb_init_respects_config_and_overrides(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, Any] = {}
+    logged: list[tuple[dict[str, Any], int]] = []
+    finished: list[int] = []
+
+    class _FakeRun:
+        def __init__(self) -> None:
+            self.summary: dict[str, Any] = {}
+
+        def log(self, data: dict[str, Any], step: int) -> None:
+            logged.append((data, step))
+
+        def finish(self, exit_code: int = 0) -> None:
+            finished.append(exit_code)
+
+    fake_run = _FakeRun()
+
+    def _fake_init(**kwargs: Any) -> _FakeRun:
+        captured.update(kwargs)
+        return fake_run
+
+    fake_wandb = types.SimpleNamespace(init=_fake_init)
+    monkeypatch.setitem(sys.modules, "wandb", fake_wandb)
+    monkeypatch.delenv("WANDB_MODE", raising=False)
+    monkeypatch.delenv("WANDB_ENTITY", raising=False)
+
+    disabled = STEP1B._init_wandb_run(  # pyright: ignore[reportPrivateUsage]
+        wandb_cfg={"enabled": False, "offline": True},
+        mode_override=None,
+        dataset_name="retinamnist",
+        seed=0,
+        architecture="resnet18",
+        output_root=tmp_path,
+        run_config={"seed": 0},
+    )
+    assert disabled is None
+
+    disabled_by_flag = STEP1B._init_wandb_run(  # pyright: ignore[reportPrivateUsage]
+        wandb_cfg={"enabled": True, "offline": True},
+        mode_override="disabled",
+        dataset_name="retinamnist",
+        seed=0,
+        architecture="resnet18",
+        output_root=tmp_path,
+        run_config={"seed": 0},
+    )
+    assert disabled_by_flag is None
+
+    run = STEP1B._init_wandb_run(  # pyright: ignore[reportPrivateUsage]
+        wandb_cfg={
+            "enabled": True,
+            "entity": None,
+            "project": "test-project",
+            "offline": True,
+            "save_dir": str(tmp_path / "wb"),
+            "save_code": False,
+            "notes": "unit test",
+            "tags": ["step1b", "qr"],
+        },
+        mode_override=None,
+        dataset_name="utkface",
+        seed=2,
+        architecture="resnet18",
+        output_root=tmp_path,
+        run_config={"seed": 2, "dataset": "utkface"},
+    )
+    assert run is fake_run
+    assert captured["entity"] is None
+    assert captured["project"] == "test-project"
+    assert captured["group"] == "step1b_utkface"
+    assert captured["name"] == "utkface_resnet18_mqr_seed2"
+    assert captured["mode"] == "offline"
+    assert captured["dir"] == str(tmp_path / "wb")
+    assert (tmp_path / "wb").is_dir()
+    assert captured["tags"] == ["step1b", "qr", "utkface", "seed2"]
+
+    STEP1B._finish_wandb_run(  # pyright: ignore[reportPrivateUsage]
+        run, exit_code=0, summary={"best_epoch": 3, "best_val_loss": 0.42}
+    )
+    assert fake_run.summary == {"best_epoch": 3, "best_val_loss": 0.42}
+    assert finished == [0]
+
+
+def test_step1b_config_includes_wandb_section() -> None:
+    cfg = STEP1B.load_step1b_config(
+        Path(__file__).parents[1] / "configs/qr/QR_step1b_eval.yaml"
+    )
+    wb = cast(dict[str, Any], cfg["wandb"])
+    assert wb["enabled"] is True
+    assert wb["offline"] is True
+    assert wb["project"] == "uncertainty-medmnist_classification"
+    assert wb["entity"] is None
