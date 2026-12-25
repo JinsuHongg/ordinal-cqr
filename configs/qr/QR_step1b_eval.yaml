@@ -1,0 +1,77 @@
+step1b:
+  output_root: ${oc.env:STEP1B_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1b}
+  step1a_summary_csv: ${oc.env:STEP1A_SUMMARY_CSV,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a/summary/step1a_summary.csv}
+  seeds: [0, 1, 2, 3, 4]
+  alphas: [0.05, 0.10, 0.15, 0.20]
+  quantiles: [0.025, 0.05, 0.075, 0.10, 0.90, 0.925, 0.95, 0.975]
+
+  datasets:
+    retinamnist:
+      num_classes: 5
+      image_size: 28
+      norm_mean: [0.5]
+      norm_std: [0.5]
+      thresholds: [0.5, 1.5, 2.5, 3.5]
+      data_dir: ${oc.env:DATA_BASE,/scratch/users/jhong36/data}/retinamnist
+      manifest_path: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/data/manifests/conference_v0_3/retinamnist/manifest.jsonl
+      random_horizontal_flip: false
+    utkface:
+      num_classes: 5
+      image_size: 128
+      norm_mean: [0.485, 0.456, 0.406]
+      norm_std: [0.229, 0.224, 0.225]
+      thresholds: [20.0, 40.0, 60.0, 80.0]
+      data_dir: ${oc.env:DATA_BASE,/scratch/users/jhong36/data}/utkface/extracted/UTKFace
+      manifest_path: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/data/manifests/conference_v0_3/utkface/manifest.jsonl
+      random_horizontal_flip: true
+
+  train:
+    architecture: resnet18
+    dropout: 0.5
+    optimizer: adamw
+    learning_rate: 1.0e-4
+    weight_decay: 0.01
+    batch_size: 64
+    max_epochs: 100
+    num_workers: 4
+    device: auto
+
+  calibrate:
+    update_readme: true
+    readme_highlight_alpha: 0.10
+    defaults:
+      class_wise: true
+      apply_empty_set_fallback: true
+      enforce_ordinal_hull: true
+      clip_corrections_nonnegative: false
+    methods:
+      ocqr:
+        class_wise: true
+        apply_empty_set_fallback: true
+        enforce_ordinal_hull: true
+        clip_corrections_nonnegative: false
+      ocqr_pooled:
+        class_wise: false
+        apply_empty_set_fallback: true
+        enforce_ordinal_hull: true
+        clip_corrections_nonnegative: false
+      ocqr_no_hull:
+        class_wise: true
+        apply_empty_set_fallback: true
+        enforce_ordinal_hull: false
+        clip_corrections_nonnegative: false
+      ocqr_no_fallback:
+        class_wise: true
+        apply_empty_set_fallback: false
+        enforce_ordinal_hull: true
+        clip_corrections_nonnegative: false
+      ocqr_raw:
+        class_wise: true
+        apply_empty_set_fallback: false
+        enforce_ordinal_hull: false
+        clip_corrections_nonnegative: false
+      ocqr_nonnegative:
+        class_wise: true
+        apply_empty_set_fallback: true
+        enforce_ordinal_hull: true
+        clip_corrections_nonnegative: true
