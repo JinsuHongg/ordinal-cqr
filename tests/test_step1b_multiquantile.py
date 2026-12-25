@@ -218,6 +218,6 @@ def test_step1b_config_includes_wandb_section() -> None:
     )
     wb = cast(dict[str, Any], cfg["wandb"])
     assert wb["enabled"] is True
-    assert wb["offline"] is True
-    assert wb["project"] == "uncertainty-medmnist_classification"
-    assert wb["entity"] is None
+    assert wb["offline"] is False
+    assert wb["project"] == "ocqr-qr-training"
+    assert wb["entity"] == "gsu-dmlab"

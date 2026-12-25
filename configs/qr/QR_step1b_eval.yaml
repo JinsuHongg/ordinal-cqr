@@ -38,9 +38,9 @@ step1b:
 
   wandb:
     enabled: true
-    entity: null
-    project: ${oc.env:WANDB_PROJECT,uncertainty-medmnist_classification}
-    offline: true
+    entity: ${oc.env:WANDB_ENTITY,gsu-dmlab}
+    project: ${oc.env:WANDB_PROJECT,ocqr-qr-training}
+    offline: false
     save_dir: ${oc.env:STEP1B_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1b}
     log_model: false
     save_code: false
