@@ -7,7 +7,7 @@
 #SBATCH --time=00:20:00
 #SBATCH --array=0-9
 #SBATCH --output=/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a/slurm_logs/%x_%A_%a.out
-#SBATCH --error=/scratch/users/j/jhong36/results/ordinal-cqr/journal_v1/step1a/slurm_logs/%x_%A_%a.err
+#SBATCH --error=/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a/slurm_logs/%x_%A_%a.err
 
 set -euo pipefail
 
