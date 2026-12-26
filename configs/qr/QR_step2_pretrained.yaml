@@ -1,0 +1,83 @@
+step2:
+  output_root: ${oc.env:STEP2_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step2_pretrained}
+  step1a_summary_csv: ${oc.env:STEP1A_SUMMARY_CSV,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1a/summary/step1a_summary.csv}
+  step1b_summary_csv: ${oc.env:STEP1B_SUMMARY_CSV,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step1b/summary/step1b_summary.csv}
+  seeds: [0, 1, 2, 3, 4]
+  alphas: [0.05, 0.10, 0.15, 0.20]
+  quantiles: [0.025, 0.05, 0.075, 0.10, 0.90, 0.925, 0.95, 0.975]
+
+  datasets:
+    retinamnist:
+      num_classes: 5
+      image_size: 28
+      norm_mean: [0.5]
+      norm_std: [0.5]
+      thresholds: [0.5, 1.5, 2.5, 3.5]
+      data_dir: ${oc.env:DATA_BASE,/scratch/users/jhong36/data}/retinamnist
+      manifest_path: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/data/manifests/conference_v0_3/retinamnist/manifest.jsonl
+      random_horizontal_flip: false
+    utkface:
+      num_classes: 5
+      image_size: 128
+      norm_mean: [0.485, 0.456, 0.406]
+      norm_std: [0.229, 0.224, 0.225]
+      thresholds: [20.0, 40.0, 60.0, 80.0]
+      data_dir: ${oc.env:DATA_BASE,/scratch/users/jhong36/data}/utkface/extracted/UTKFace
+      manifest_path: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/data/manifests/conference_v0_3/utkface/manifest.jsonl
+      random_horizontal_flip: true
+
+  train:
+    architecture: resnet18
+    weights: IMAGENET1K_V1
+    dropout: 0.5
+    optimizer: adamw
+    learning_rate: 1.0e-4
+    weight_decay: 0.01
+    batch_size: 64
+    max_epochs: 100
+    num_workers: 4
+    device: auto
+
+  wandb:
+    enabled: true
+    entity: ${oc.env:WANDB_ENTITY,gsu-dmlab}
+    project: ${oc.env:WANDB_PROJECT,ocqr-qr-training}
+    offline: false
+    save_dir: ${oc.env:STEP2_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step2_pretrained}
+    log_model: false
+    save_code: false
+    notes: Controlled ImageNet-pretrained ResNet-18 (weights-only change vs Step 1-A/1-B)
+    tags: [step2, pretrained, imagenet1k, resnet18]
+
+  evaluate:
+    update_readme: true
+    readme_highlight_alpha: 0.10
+    rng_seed_multiplier: 1009
+    rng_alpha_scale: 1000
+    aps_randomized: true
+    aps_disallow_zero_sets: false
+    raps:
+      kreg_candidates: [1, 2, 3]
+      lambda_candidates: [0.001, 0.01, 0.05, 0.1, 0.2]
+    clustered:
+      num_clusters: 2
+      random_state: 42
+    cls_methods:
+      lac: {base_method: lac, apply_empty_fallback: false, apply_ordinal_hull: false}
+      aps: {base_method: aps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      oaps: {base_method: oaps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_lac: {base_method: m_lac, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_lac_hull: {base_method: m_lac, apply_empty_fallback: false, apply_ordinal_hull: true}
+      m_aps: {base_method: m_aps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_aps_hull: {base_method: m_aps, apply_empty_fallback: false, apply_ordinal_hull: true}
+      m_oaps: {base_method: m_oaps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_oaps_hull: {base_method: m_oaps, apply_empty_fallback: false, apply_ordinal_hull: true}
+      raps: {base_method: raps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      clustered: {base_method: clustered, apply_empty_fallback: false, apply_ordinal_hull: false}
+    qr_methods:
+      ocqr: {class_wise: true, apply_empty_fallback: true, apply_ordinal_hull: true, clip_nonnegative: false}
+      ocqr_pooled: {class_wise: false, apply_empty_fallback: true, apply_ordinal_hull: true, clip_nonnegative: false}
+      ocqr_no_hull: {class_wise: true, apply_empty_fallback: true, apply_ordinal_hull: false, clip_nonnegative: false}
+      ocqr_no_fallback: {class_wise: true, apply_empty_fallback: false, apply_ordinal_hull: true, clip_nonnegative: false}
+      ocqr_raw: {class_wise: true, apply_empty_fallback: false, apply_ordinal_hull: false, clip_nonnegative: false}
+      ocqr_nonnegative: {class_wise: true, apply_empty_fallback: true, apply_ordinal_hull: true, clip_nonnegative: true}
