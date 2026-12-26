@@ -17,6 +17,20 @@ CONFIG_PATH="${CONFIG_PATH:-${PROJECT_DIR}/configs/qr/QR_solar_temporal.yaml}"
 SOLAR_TEMPORAL_OUTPUT_ROOT="${SOLAR_TEMPORAL_OUTPUT_ROOT:-/scratch/users/jhong36/results/ordinal-cqr/journal_v1/solar_temporal}"
 PYTHON_BIN="${PYTHON_BIN:-/home/user/j/jhong36/miniforge3/envs/ocqr/bin/python}"
 
+# Guard against stale inherited shell variables pointing to deleted or typo paths.
+if [[ -z "${SURYA_ZARR_PATH:-}" || ! -d "${SURYA_ZARR_PATH}" ]]; then
+  export SURYA_ZARR_PATH="/scratch/users/jhong36/surya-bench-224-interarea.zarr"
+fi
+if [[ -z "${SURYA_INDEX_DIR:-}" || ! -f "${SURYA_INDEX_DIR}/validation.csv" ]]; then
+  export SURYA_INDEX_DIR="/scratch/users/jhong36/data/surya_index"
+fi
+if [[ -z "${SURYA_STATS_PATH:-}" || ! -f "${SURYA_STATS_PATH}" ]]; then
+  export SURYA_STATS_PATH="/scratch/users/jhong36/surya_stats/los_mag_stat_224_unambiguous.yaml"
+fi
+if [[ -z "${SURYA_LIMB_MASK_PATH:-}" || ! -f "${SURYA_LIMB_MASK_PATH}" ]]; then
+  export SURYA_LIMB_MASK_PATH="/scratch/users/jhong36/surya_stats/limb_mask_224.npy"
+fi
+
 mkdir -p "${SOLAR_TEMPORAL_OUTPUT_ROOT}/slurm_logs"
 cd "${PROJECT_DIR}"
 
