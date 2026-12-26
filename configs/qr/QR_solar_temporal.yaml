@@ -1,0 +1,85 @@
+solar_temporal:
+  output_root: ${oc.env:SOLAR_TEMPORAL_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/solar_temporal}
+  checkpoint_base: ${oc.env:PROJ_FILES_DIR,/home/user/j/jhong36/proj_files/ordinal-cqr}/outputs/conference_v0_3/solar_flare
+  seeds: [0, 1, 2, 3, 4]
+  cls_alphas: [0.05, 0.10, 0.15, 0.20]
+  qr_alpha: 0.10
+  years: [2020, 2021, 2022, 2023, 2024]
+  num_classes: 5
+  class_names: [FQ/A, B, C, M, X]
+  thresholds: [2.0, 3.0, 4.0, 5.0]
+
+  data:
+    zarr_path: ${oc.env:SURYA_ZARR_PATH,/scratch/users/jhong36/surya-bench-224-interarea.zarr}
+    index_dir: ${oc.env:SURYA_INDEX_DIR,/scratch/users/jhong36/data/surya_index}
+    stat_path: ${oc.env:SURYA_STATS_PATH,/scratch/users/jhong36/surya_stats/los_mag_stat_224_unambiguous.yaml}
+    limb_mask_path: ${oc.env:SURYA_LIMB_MASK_PATH,/scratch/users/jhong36/surya_stats/limb_mask_224.npy}
+    split_files:
+      validation: validation.csv
+      calibration: leaky_validation.csv
+      test: test.csv
+    excluded_goes_classes: [M0.9]
+    fq_max_intensity_exclusion_threshold: 1.0e-7
+    expected_channels: 13
+    expected_image_size: [224, 224]
+    input_time_delta: [0]
+
+  extract:
+    batch_size: 128
+    num_workers: 4
+    device: auto
+
+  checkpoints:
+    cls:
+      0: cls/seed_0/training/job_4093485/checkpoints/g83dvez2_resnet18_cls_oaps_epoch=2-val_loss=0.8844.ckpt
+      1: cls/seed_1/training/job_4093486/checkpoints/9onrtem6_resnet18_cls_oaps_epoch=1-val_loss=0.9238.ckpt
+      2: cls/seed_2/training/job_4093487/checkpoints/rku35iry_resnet18_cls_oaps_epoch=1-val_loss=0.9422.ckpt
+      3: cls/seed_3/training/job_4093488/checkpoints/x4bcb98q_resnet18_cls_oaps_epoch=2-val_loss=0.9359.ckpt
+      4: cls/seed_4/training/job_4093489/checkpoints/i7fai8uy_resnet18_cls_oaps_epoch=1-val_loss=0.9274.ckpt
+    copoc:
+      0: copoc/seed_0/training/job_4093490/checkpoints/ueaaoty9_resnet18_copoc_surya_bench_epoch=3-val_loss=0.9773.ckpt
+      1: copoc/seed_1/training/job_4093491/checkpoints/ib4viazj_resnet18_copoc_surya_bench_epoch=3-val_loss=0.9522.ckpt
+      2: copoc/seed_2/training/job_4093492/checkpoints/q066zb2q_resnet18_copoc_surya_bench_epoch=3-val_loss=0.9437.ckpt
+      3: copoc/seed_3/training/job_4093493/checkpoints/up21ivfg_resnet18_copoc_surya_bench_epoch=4-val_loss=0.9377.ckpt
+      4: copoc/seed_4/training/job_4093494/checkpoints/ijks89m1_resnet18_copoc_surya_bench_epoch=2-val_loss=1.0084.ckpt
+    qr:
+      0: qr/seed_0/training/job_4057072/checkpoints/bu2z1vlt_resnet18_qr_q89_epoch=5-val_loss=0.1144.ckpt
+      1: qr/seed_1/training/job_4093739/checkpoints/4ilpfvmp_resnet18_qr_q89_epoch=6-val_loss=0.1140.ckpt
+      2: qr/seed_2/training/job_4093740/checkpoints/zisv7wkz_resnet18_qr_q89_epoch=4-val_loss=0.1139.ckpt
+      3: qr/seed_3/training/job_4093741/checkpoints/vtf6guyx_resnet18_qr_q89_epoch=8-val_loss=0.1053.ckpt
+      4: qr/seed_4/training/job_4093742/checkpoints/tf44083n_resnet18_qr_q89_epoch=6-val_loss=0.1119.ckpt
+
+  evaluate:
+    update_readme: true
+    readme_highlight_alpha: 0.10
+    rng_seed_multiplier: 1009
+    rng_alpha_scale: 1000
+    aps_randomized: true
+    aps_disallow_zero_sets: false
+    raps:
+      kreg_candidates: [1, 2, 3]
+      lambda_candidates: [0.001, 0.01, 0.05, 0.1, 0.2]
+    clustered:
+      num_clusters: 2
+      random_state: 42
+    qr_lower_idx: 0
+    qr_upper_idx: 2
+    cls_methods:
+      lac: {base_method: lac, apply_empty_fallback: false, apply_ordinal_hull: false}
+      aps: {base_method: aps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      oaps: {base_method: oaps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_lac: {base_method: m_lac, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_lac_hull: {base_method: m_lac, apply_empty_fallback: false, apply_ordinal_hull: true}
+      m_aps: {base_method: m_aps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_aps_hull: {base_method: m_aps, apply_empty_fallback: false, apply_ordinal_hull: true}
+      m_oaps: {base_method: m_oaps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      m_oaps_hull: {base_method: m_oaps, apply_empty_fallback: false, apply_ordinal_hull: true}
+      raps: {base_method: raps, apply_empty_fallback: false, apply_ordinal_hull: false}
+      clustered: {base_method: clustered, apply_empty_fallback: false, apply_ordinal_hull: false}
+    qr_methods:
+      ocqr: {class_wise: true, apply_empty_fallback: true, apply_ordinal_hull: true, clip_nonnegative: false}
+      ocqr_pooled: {class_wise: false, apply_empty_fallback: true, apply_ordinal_hull: true, clip_nonnegative: false}
+      ocqr_no_hull: {class_wise: true, apply_empty_fallback: true, apply_ordinal_hull: false, clip_nonnegative: false}
+      ocqr_no_fallback: {class_wise: true, apply_empty_fallback: false, apply_ordinal_hull: true, clip_nonnegative: false}
+      ocqr_raw: {class_wise: true, apply_empty_fallback: false, apply_ordinal_hull: false, clip_nonnegative: false}
+      ocqr_nonnegative: {class_wise: true, apply_empty_fallback: true, apply_ordinal_hull: true, clip_nonnegative: true}
