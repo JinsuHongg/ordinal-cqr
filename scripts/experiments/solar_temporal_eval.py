@@ -235,9 +235,12 @@ class _SuryaZarrDataset(Dataset[tuple[torch.Tensor, float, int]]):
         arr = np.asarray(self._get_images_array(year)[frame_idx], dtype=np.float32)
         transformed = np.sign(arr) * np.log1p(np.abs(arr))
         normalized = ((transformed - self.mean) / self.std) * self.limb_mask
+        # Surya ResNet backbones expect (C, T, H, W) per sample (T=1).
         return cast(
             torch.Tensor,
-            cast(Any, torch).from_numpy(np.ascontiguousarray(normalized, dtype=np.float32)),
+            cast(Any, torch)
+            .from_numpy(np.ascontiguousarray(normalized, dtype=np.float32))
+            .unsqueeze(1),
         ), z_val, y_val
 
 
