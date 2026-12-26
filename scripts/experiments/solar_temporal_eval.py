@@ -18,12 +18,22 @@ from typing import Any, cast
 import numpy as np
 import pandas as pd  # pyright: ignore[reportMissingTypeStubs]
 import torch
+import zarr  # pyright: ignore[reportMissingTypeStubs]
 from loguru import logger
 from omegaconf import OmegaConf
 from sklearn.cluster import KMeans  # pyright: ignore[reportMissingTypeStubs]
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 
-from ordinal_cqr.datasets.flare_cls_datasets import FlareSuryaBenchDataset
+from ordinal_cqr.datasets.flare_cls_datasets import (
+    _map_goes_class,  # pyright: ignore[reportPrivateUsage]
+    filter_ocqr_flare_rows,
+)
+from ordinal_cqr.datasets.surya_zarr import (
+    discover_surya_year_groups,
+    surya_year_store_path,
+    timestamps_in_surya_year_partition,
+    unambiguous_surya_timestamps,
+)
 from ordinal_cqr.experiments.prediction_artifacts import wilson_confidence_interval
 from ordinal_cqr.explainability import (
     apply_ordinal_postprocessing,
@@ -139,25 +149,111 @@ def _load_solar_model(
     return model
 
 
+class _SuryaZarrDataset(Dataset[tuple[torch.Tensor, float, int]]):
+    """Minimal Zarr v2 reader matching the conference SuryaBench preprocessing."""
+
+    def __init__(
+        self,
+        *,
+        zarr_path: Path,
+        index_csv: Path,
+        stat_path: Path,
+        limb_mask_path: Path,
+        expected_channels: int,
+        expected_image_size: tuple[int, int],
+        fq_max_intensity: float,
+        excluded_goes_classes: tuple[str, ...],
+    ) -> None:
+        self.zarr_path = zarr_path
+        stats = OmegaConf.load(stat_path)
+        self.mean = np.asarray(stats.mean, dtype=np.float32)[:, None, None]
+        self.std = np.asarray(stats.std, dtype=np.float32)[:, None, None]
+        self.limb_mask = np.asarray(np.load(limb_mask_path), dtype=np.float32)[None, :, :]
+        expected_ch_names = [str(c) for c in stats.channels]
+        if self.mean.shape[0] != expected_channels or self.limb_mask.shape[-2:] != expected_image_size:
+            raise ValueError("Stats or limb mask dimensions do not match expected Surya shape.")
+
+        raw_df = pd.read_csv(index_csv)  # pyright: ignore[reportUnknownMemberType]
+        if "max_intensity" not in raw_df.columns:
+            raw_df = raw_df.copy()
+            raw_df["max_intensity"] = cast(Any, raw_df["max_goes_class"]).map(_map_cls_to_intensity)
+        filtered = filter_ocqr_flare_rows(
+            raw_df,
+            ordinal_label_column="max_goes_class",
+            numeric_target_column="max_intensity",
+            fq_max_intensity=fq_max_intensity,
+            excluded_goes_classes=excluded_goes_classes,
+        )
+        filtered = filtered.copy()
+        filtered["timestamp"] = cast(Any, pd).to_datetime(filtered["timestamp"])
+        split_years = {str(int(y)) for y in cast(Any, filtered["timestamp"]).dt.year.unique()}
+        label_map: dict[pd.Timestamp, tuple[float, int]] = {}
+        for row in cast(Any, filtered[["timestamp", "max_intensity", "max_goes_class"]]).itertuples(index=False):
+            ts = cast(pd.Timestamp, pd.Timestamp(row[0]))
+            z_val = float(np.log10(float(row[1])) + 9.0)
+            g_str = str(row[2]).upper()
+            y_val = 0 if g_str == "FQ" else _map_goes_class(g_str)
+            label_map[ts] = (z_val, y_val)
+
+        available_years = [y for y in discover_surya_year_groups(zarr_path) if y in split_years]
+        records: list[tuple[pd.Timestamp, str, int, float, int]] = []
+        for year in available_years:
+            store_path = surya_year_store_path(zarr_path, year)
+            group: Any = cast(Any, zarr).open_group(str(store_path), mode="r")
+            img_arr: Any = group["images"]
+            ch_names = [str(c) for c in img_arr.attrs.get("channels", [])]
+            if ch_names and ch_names != expected_ch_names:
+                raise ValueError(f"Channel mismatch in {store_path}: {ch_names} != {expected_ch_names}")
+            if int(img_arr.shape[1]) != expected_channels or tuple(int(d) for d in img_arr.shape[-2:]) != expected_image_size:
+                raise ValueError(f"Unexpected image shape in {store_path}: {img_arr.shape}")
+            raw_ns = np.asarray(group["time"][:], dtype=np.int64)
+            ts_index = pd.DatetimeIndex(raw_ns)
+            in_year = timestamps_in_surya_year_partition(ts_index, year)
+            unique_ts = set(unambiguous_surya_timestamps(in_year).tolist())
+            for frame_idx, ts_ns in enumerate(raw_ns):
+                ts = cast(pd.Timestamp, pd.Timestamp(ts_ns))
+                if ts in unique_ts and ts in label_map:
+                    z_val, y_val = label_map[ts]
+                    records.append((ts, year, frame_idx, z_val, y_val))
+
+        records.sort(key=lambda item: item[0])
+        self._records = records
+        self.valid_timestamps = [item[0] for item in records]
+        self._stores: dict[str, Any] = {}
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def _get_images_array(self, year: str) -> Any:
+        if year not in self._stores:
+            store_path = surya_year_store_path(self.zarr_path, year)
+            self._stores[year] = cast(Any, zarr).open_group(str(store_path), mode="r")["images"]
+        return self._stores[year]
+
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, float, int]:
+        _ts, year, frame_idx, z_val, y_val = self._records[idx]
+        arr = np.asarray(self._get_images_array(year)[frame_idx], dtype=np.float32)
+        transformed = np.sign(arr) * np.log1p(np.abs(arr))
+        normalized = ((transformed - self.mean) / self.std) * self.limb_mask
+        return cast(
+            torch.Tensor,
+            cast(Any, torch).from_numpy(np.ascontiguousarray(normalized, dtype=np.float32)),
+        ), z_val, y_val
+
+
 def _build_split_dataset(
     split_name: str, index_csv: Path, data_cfg: dict[str, Any]
-) -> FlareSuryaBenchDataset:
+) -> _SuryaZarrDataset:
+    del split_name
+    img_size_raw = [int(v) for v in data_cfg.get("expected_image_size", [224, 224])]
     excluded = tuple(str(v) for v in data_cfg.get("excluded_goes_classes", ["M0.9"]))
-    return FlareSuryaBenchDataset(
-        input_zarr_path=str(data_cfg["zarr_path"]),
-        input_time_delta=[int(v) for v in data_cfg.get("input_time_delta", [0])],
-        input_stat_path=str(data_cfg["stat_path"]),
-        flare_index_path=str(index_csv),
-        limb_mask_path=str(data_cfg["limb_mask_path"]),
-        label_type="max_intensity",
-        target_norm_type="log",
-        phase=split_name,
+    return _SuryaZarrDataset(
+        zarr_path=Path(str(data_cfg["zarr_path"])),
+        index_csv=index_csv,
+        stat_path=Path(str(data_cfg["stat_path"])),
+        limb_mask_path=Path(str(data_cfg["limb_mask_path"])),
         expected_channels=int(data_cfg.get("expected_channels", 13)),
-        expected_image_size=[int(v) for v in data_cfg.get("expected_image_size", [224, 224])],
-        require_per_channel_stats=True,
-        apply_limb_mask=True,
-        ordinal_label_type="max_goes_class",
-        filter_numeric_target_column="max_intensity",
+        expected_image_size=(img_size_raw[0], img_size_raw[1]),
         fq_max_intensity=float(data_cfg.get("fq_max_intensity_exclusion_threshold", 1e-7)),
         excluded_goes_classes=excluded,
     )
@@ -165,7 +261,7 @@ def _build_split_dataset(
 
 def _forward_solar_split(
     model: torch.nn.Module,
-    dataset: FlareSuryaBenchDataset,
+    dataset: _SuryaZarrDataset,
     batch_size: int,
     num_workers: int,
     device: torch.device,
