@@ -522,7 +522,11 @@ def _write_readme(
     (output_root / "README.md").write_text(content, encoding="utf-8")
 
 
-def run_tabular_suite(cfg: dict[str, Any], output_root: Path) -> None:
+def run_tabular_suite(
+    cfg: dict[str, Any],
+    output_root: Path,
+    selected_datasets: list[str] | None = None,
+) -> None:
     """Train and evaluate all 17 conformal methods across configured tabular datasets."""
     start = time.perf_counter()
     summary_dir = output_root / "summary"
@@ -539,7 +543,13 @@ def run_tabular_suite(cfg: dict[str, Any], output_root: Path) -> None:
     per_class_acc: dict[tuple[str, str, str, float, int], list[dict[str, Any]]] = defaultdict(list)
     diag_rows: list[dict[str, Any]] = []
 
-    for ds_name, ds_cfg in cast(dict[str, dict[str, Any]], cfg["datasets"]).items():
+    datasets_cfg = cast(dict[str, dict[str, Any]], cfg["datasets"])
+    items = (
+        [(k, datasets_cfg[k]) for k in selected_datasets]
+        if selected_datasets is not None
+        else list(datasets_cfg.items())
+    )
+    for ds_name, ds_cfg in items:
         df = pd.read_csv(Path(str(ds_cfg["csv_path"])))  # pyright: ignore[reportUnknownMemberType]
         target_col = str(ds_cfg["target_col"])
         group_col_raw = ds_cfg.get("group_col")
@@ -710,6 +720,7 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Step 3 tabular ordinal benchmark suite")
     parser.add_argument("--config", type=Path, required=True)
     parser.add_argument("--output-root", type=Path, default=None)
+    parser.add_argument("--datasets", nargs="+", default=None)
     return parser.parse_args()
 
 
@@ -717,7 +728,8 @@ def main() -> None:
     args = _parse_args()
     cfg = load_step3_config(Path(args.config))
     output_root = Path(args.output_root or os.environ.get("STEP3_OUTPUT_ROOT") or cfg["output_root"])
-    run_tabular_suite(cfg, output_root)
+    selected = [str(d) for d in args.datasets] if args.datasets is not None else None
+    run_tabular_suite(cfg, output_root, selected_datasets=selected)
 
 
 if __name__ == "__main__":

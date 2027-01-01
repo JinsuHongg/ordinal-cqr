@@ -23,6 +23,15 @@ step3:
       num_classes: 5
       split_ratios: [0.50, 0.15, 0.15, 0.20]
       notes: Continuous total_UPDRS with strict subject-disjoint splits; motor_UPDRS excluded to prevent target leakage.
+    abalone:
+      csv_path: ${oc.env:TABULAR_DATA_DIR,/scratch/users/jhong36/data/tabular}/abalone.csv
+      target_col: rings
+      group_col: null
+      drop_cols: []
+      thresholds: [7.5, 9.5, 11.5, 13.5]
+      num_classes: 5
+      split_ratios: [0.60, 0.10, 0.15, 0.15]
+      notes: UCI Abalone physical age (rings, one-hot sex features) binned into <=7, 8-9, 10-11, 12-13, >=14.
 
   train:
     hidden_dims: [128, 64]
