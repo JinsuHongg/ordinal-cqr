@@ -1,0 +1,25 @@
+step4:
+  journal_root: ${oc.env:JOURNAL_V1_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1}
+  output_root: ${oc.env:STEP4_OUTPUT_ROOT,/scratch/users/jhong36/results/ordinal-cqr/journal_v1/step4_analysis}
+  seeds: [0, 1, 2, 3, 4]
+  highlight_alpha: 0.10
+  thresholds:
+    retinamnist: [0.5, 1.5, 2.5, 3.5]
+    utkface: [20.0, 40.0, 60.0, 80.0]
+    solar_flare: [2.0, 3.0, 4.0, 5.0]
+  qr_indices:
+    retinamnist: [1, 6]
+    utkface: [1, 6]
+    solar_flare: [0, 2]
+  nk_sensitivity:
+    alpha: 0.10
+    n_k_values: [5, 8, 9, 10, 20, 40, 80, 160]
+    n_draws: 20
+    rng_seed: 2027
+    datasets: [retinamnist, utkface, solar_flare]
+  multi_split:
+    alpha: 0.10
+    n_splits: 25
+    cal_fraction: 0.5
+    rng_seed: 2028
+    datasets: [retinamnist, utkface, solar_flare]
