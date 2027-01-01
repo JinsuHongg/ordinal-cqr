@@ -471,6 +471,8 @@ def _write_readme(
     summary_rows: list[dict[str, Any]],
     diag_rows: list[dict[str, Any]],
     highlight_alpha: float,
+    evaluated_datasets: list[str],
+    dataset_notes: dict[str, str],
 ) -> None:
     sub = [r for r in summary_rows if abs(float(r["alpha"]) - highlight_alpha) < 1e-6]
     lines = [
@@ -501,12 +503,16 @@ def _write_readme(
     for d in diag_rows:
         diag_lines.append(f"| {d['dataset']} | {d['family']} | {d['metric']} | {d['value']:.4f} |")
 
+    ds_summary = ", ".join(
+        f"`{name}` ({dataset_notes[name]})" if name in dataset_notes else f"`{name}`"
+        for name in evaluated_datasets
+    )
     content = "\n".join(
         [
             "# Step 3 Tabular Ordinal Summary (`journal_v1/step3_tabular`)",
             "",
             f"- **Status**: Completed ({datetime.now(UTC).strftime('%Y-%m-%d %H:%M UTC')})",
-            "- **Datasets**: `california_housing` (stratified per-seed row split; right-censored cap at `5.00001`), `parkinsons_updrs` (strict per-seed **subject-disjoint** split; `motor_UPDRS` excluded to avoid leakage)",
+            f"- **Datasets**: {ds_summary}",
             "- **Backbone**: PyTorch MLP (`128 -> 64`, ReLU, dropout `0.2`), train-only `StandardScaler`, both `cls` (CE) and `mqr` (8-quantile pinball)",
             "",
             "## Diagnostics (5-seed mean)",
@@ -712,7 +718,20 @@ def run_tabular_suite(
         encoding="utf-8",
     )
     if bool(eval_cfg.get("update_readme", True)):
-        _write_readme(output_root, summary_rows, diag_rows, float(eval_cfg.get("readme_highlight_alpha", 0.10)))
+        evaluated_names = [name for name, _ in items]
+        notes_map = {
+            name: str(ds_c["notes"])
+            for name, ds_c in items
+            if ds_c.get("notes") is not None
+        }
+        _write_readme(
+            output_root,
+            summary_rows,
+            diag_rows,
+            float(eval_cfg.get("readme_highlight_alpha", 0.10)),
+            evaluated_names,
+            notes_map,
+        )
     logger.info(f"Step 3 tabular suite completed in {time.perf_counter() - start:.1f}s -> {summary_dir}")
 
 

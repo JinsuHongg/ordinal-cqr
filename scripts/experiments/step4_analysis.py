@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
 import math
 import os
+import subprocess
 from collections import defaultdict
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
@@ -51,13 +53,33 @@ def _read_csv(path: Path) -> list[dict[str, str]]:
         return list(csv.DictReader(handle))
 
 
+def _config_sha256(cfg: dict[str, Any]) -> str:
+    canonical = json.dumps(cfg, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _git_sha() -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return proc.stdout.strip() or None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def load_step4_config(config_path: Path) -> dict[str, Any]:
-    """Load and resolve Track 4 analysis configuration."""
+    """Load and resolve Track 4 analysis configuration with SHA-256 hash."""
     raw = cast(
         dict[str, Any],
         OmegaConf.to_container(OmegaConf.load(config_path), resolve=True),
     )
-    return dict(cast(dict[str, Any], raw.get("step4", raw)))
+    section = dict(cast(dict[str, Any], raw.get("step4", raw)))
+    section["config_sha256"] = _config_sha256(section)
+    return section
 
 
 def _ocqr_raw_sets(
@@ -695,7 +717,19 @@ def run_track4_analysis(cfg: dict[str, Any], *, skip_plots: bool = False) -> Non
         generate_figures(output_root=output_root, journal_root=journal_root, integrated=integrated, nk_rows=nk_rows)
 
     (summary_dir / "step4_provenance.json").write_text(
-        json.dumps({"created_at_utc": datetime.now(UTC).isoformat(), "journal_root": str(journal_root)}, indent=2),
+        json.dumps(
+            {
+                "created_at_utc": datetime.now(UTC).isoformat(),
+                "config_sha256": cfg.get("config_sha256"),
+                "git_sha": _git_sha(),
+                "journal_root": str(journal_root),
+                "versions": {
+                    "numpy": np.__version__,
+                    "torch": torch.__version__,
+                },
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     readme = "\n".join(
